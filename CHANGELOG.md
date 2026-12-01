@@ -2,10 +2,21 @@
 
 All notable changes to TCPeer are documented in this file.
 
+## [1.0-beta.122] - 2026-12-01
+
+### Fixed
+
+- Refresh the Android physical interface's addresses on each connection. If Android still reports a stable IPv6 address as tentative, verify that the kernel can bind it before choosing the coordinator transport. TCP4 coordinator sessions continue to skip IPv6 endpoint queries.
+
 ## [1.0-beta.121] - 2026-11-27
 
 ### Fixed
 - Prefer non-deprecated stable IPv6 addresses (`selectStableLinkAddresses`) in `TcpPeerVpnService.kt`, falling back to valid non-temporary addresses instead of dropping IPv6 completely when a stable IPv6 address is marked deprecated, and log raw `LinkAddress` flags when IPv6 discovery is empty.
+
+### Post-release revision
+
+- Retry DHCPv6 Prefix Delegation and require three consecutive failures before falling back to a ULA prefix.
+- Drop initial TCP SYN packets to offline peers so clients can retry instead of receiving an immediate TCP reset.
 
 ## [1.0-beta.120] - 2026-11-27
 

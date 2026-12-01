@@ -542,9 +542,18 @@ or:
 TCP6
 ```
 
-When a usable IPv6 path exists, TCPeer can use a direct TCP6 connection.
+TCPeer prefers TCP6 for direct connections when both peers have usable IPv6 endpoints.
 
 TCP4 remains available for networks where direct IPv6 connectivity is unavailable.
+
+When the device has usable IPv6 and the coordinator resolves to IPv6, the
+coordinator connection uses TCP6 without falling back to TCP4. A coordinator
+session established over TCP4 skips IPv6 endpoint queries.
+
+On each connection, Android refreshes the addresses on the selected physical
+interface. If Android still reports a stable IPv6 address as tentative, TCPeer
+checks whether the kernel can bind that address before using it to choose the
+coordinator transport.
 
 The inner VPN remains dual-stack regardless of which outer family is selected.
 
@@ -754,6 +763,9 @@ A delegated prefix can then be used for TCPeer's IPv6 network.
 This allows TCPeer to provide routed IPv6 connectivity to VPN clients using upstream-delegated address space.
 
 When a routable delegated prefix is available, IPv6 can operate without NAT66.
+
+The server retries DHCPv6-PD and falls back to a ULA prefix only after three
+consecutive failures.
 
 When the configured topology requires translation, NAT66 can be enabled instead.
 
@@ -1458,7 +1470,7 @@ Typical direct port pool (`direct_port` through `direct_port + 7`):
 7444-7451/TCP
 ```
 
-For `Simultaneous-Open` across stateful NAT/CGNATs (including `RST`-sending CGNATs and NAPT66), peers pre-open `ENDPOINT-QUERY` keepalive mappings across the 8-port pool in both `IPv4` and stable (non-temporary, non-deprecated) `IPv6`, run unified `PING`/`PONG` liveness (`15s` periodic `PING`, `45s` without `PONG`, `10s` final probe) on both Coordinator (`AUTH` and `ENDPOINT-QUERY`) and data-plane streams, calibrate clock offset via `PING`/`PONG` (`T1`/`T2`/`T3`/`T4` min-RTT), and compensate new-flow `IPv4-Connect-Ms` delay via synchronized `Start-Ms` / `Local-Port` coordination.
+For `Simultaneous-Open` across stateful NAT/CGNATs (including `RST`-sending CGNATs and NAPT66), peers pre-open `ENDPOINT-QUERY` keepalive mappings across the 8-port pool for the available address families (a TCP4 coordinator session skips IPv6 endpoint queries), run unified `PING`/`PONG` liveness (`15s` periodic `PING`, `45s` without `PONG`, `10s` final probe) on both Coordinator (`AUTH` and `ENDPOINT-QUERY`) and data-plane streams, calibrate clock offset via `PING`/`PONG` (`T1`/`T2`/`T3`/`T4` min-RTT), and compensate new-flow `IPv4-Connect-Ms` delay via synchronized `Start-Ms` / `Local-Port` coordination.
 
 ## Linux client
 

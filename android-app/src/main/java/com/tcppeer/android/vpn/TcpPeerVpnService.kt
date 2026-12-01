@@ -64,6 +64,7 @@ import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
 import java.net.ConnectException
 import java.net.Socket
 import java.net.ServerSocket
@@ -493,7 +494,38 @@ class TcpPeerVpnService : VpnService() {
         }
         val activeLinkProperties = physicalNetwork?.let(connectivityManager::getLinkProperties)
         val allLinkAddresses = activeLinkProperties?.linkAddresses.orEmpty()
-        val stableLinkAddresses = selectStableLinkAddresses(allLinkAddresses)
+        val kernelAddresses = activeLinkProperties?.interfaceName?.let { name ->
+            runCatching { NetworkInterface.getByName(name)?.inetAddresses?.toList() }
+                .onFailure { Log.w(TAG, "Cannot read current addresses on interface $name", it) }
+                .getOrNull()
+        }
+        val currentLinks = if (kernelAddresses == null) allLinkAddresses else allLinkAddresses.filter { link ->
+            !TransportPolicy.isUsableIpv6(link.address) ||
+                kernelAddresses.any { it.address.contentEquals(link.address.address) }
+        }
+        val stableLinks = selectStableLinkAddresses(currentLinks)
+        // Some Android versions retain the TENTATIVE flag in LinkProperties
+        // after the kernel has finished DAD. Test the exact source address
+        // on the selected interface before using it to choose the coordinator family.
+        val recoveredLinks = if (kernelAddresses != null &&
+            stableLinks.none { TransportPolicy.isUsableIpv6(it.address) }
+        ) {
+            currentLinks.filter { link ->
+                TransportPolicy.isUsableIpv6(link.address) &&
+                    (link.flags and 0x40) != 0 && (link.flags and 0x09) == 0 &&
+                    runCatching {
+                        OsTcpSocket(OsConstants.AF_INET6).use { probe ->
+                            probe.bindNetwork(physicalNetwork)
+                            probe.bind(InetSocketAddress(link.address, 0))
+                        }
+                    }.onSuccess {
+                        Log.i(TAG, "Kernel confirmed IPv6 source ${link.address.hostAddress} on network=$physicalNetwork")
+                    }.isSuccess
+            }
+        } else {
+            emptyList()
+        }
+        val stableLinkAddresses = stableLinks + recoveredLinks
         val activeAddresses = stableLinkAddresses.map { it.address } +
             TransportPolicy.clatIpv4Addresses()
         val (localIpv4, localIpv6) = TransportPolicy.localAddresses(activeAddresses)
