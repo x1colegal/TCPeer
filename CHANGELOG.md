@@ -6,7 +6,7 @@ All notable changes to TCPeer are documented in this file.
 
 ### Fixed
 
-- Refresh the Android physical interface's addresses on each connection. If Android still reports a stable IPv6 address as tentative, verify that the kernel can bind it before choosing the coordinator transport. TCP4 coordinator sessions continue to skip IPv6 endpoint queries.
+- Refresh the Android physical interface's addresses on each connection. If Android still reports a stable IPv6 address as tentative, verify that the kernel can bind it before choosing the coordinator transport.
 
 ## [1.0-beta.121] - 2026-11-27
 
