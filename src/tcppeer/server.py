@@ -26,7 +26,14 @@ from tcppeer.auth import authentication_proof, proof_matches
 from tcppeer.dhcp import DhcpServer
 from tcppeer.dns import discover_upstream_dns
 from tcppeer.exit_node import ExitNodeFirewall
-from tcppeer.packet import build_dhcp_packet, build_tcp_reset, extract_dhcp_payload, is_tcp_syn
+from tcppeer.packet import (
+    build_dhcp_packet,
+    build_tcp_reset,
+    build_tcp_reset_for_flow,
+    extract_dhcp_payload,
+    is_tcp_syn,
+    parse_tcp_flow,
+)
 from tcppeer.protocol import ControlMessage, ProtocolError, encode_data, encode_data_plane_control, encode_tpp_control, read_control, read_data
 from tcppeer.ra import ALL_NODES, build_router_advertisement, ipv6_source, is_router_solicitation
 from tcppeer.pd import PrefixDelegationClient, discover_ipv6_upstream, router_address, slaac_subnet
@@ -282,6 +289,7 @@ class Server:
         self._ipv6_port_pool: list[tuple[int, int]] = []
         self._registration_complete = asyncio.Event()
         self._pending_tpp_pings: dict[int, asyncio.Future] = {}
+        self._active_tcp_flows: dict[str, dict[tuple[int, bytes, int, bytes, int], int]] = {}
         self.exit_node = ExitNodeFirewall(config, config.tun_name)
         self._active_ipv6_prefix = config.ipv6_prefix
         self._active_server_ipv6 = config.server_ipv6
@@ -869,6 +877,8 @@ class Server:
             values["endpoint"] = None
         self.store.update_peer(peer_id, **values)
         self._index_peer_overlays(peer_id, overlay_ipv4, overlay_ipv6)
+        if message.get("Online") != "yes":
+            self._schedule_reset_peer_tcp_flows(peer_id)
 
     def _load_overlay_peer_index(self) -> None:
         for row in self.store.connection.execute(
@@ -1891,6 +1901,65 @@ class Server:
             except (BrokenPipeError, ConnectionError):
                 pass
 
+    def _track_tcp_flow(self, peer_id: str, packet: bytes, *, outbound: bool) -> None:
+        parsed = parse_tcp_flow(packet)
+        if parsed is None:
+            return
+        version, src_ip, src_port, dst_ip, dst_port, seq, ack, flags, payload_len = parsed
+        all_flows = getattr(self, "_active_tcp_flows", None)
+        if all_flows is None:
+            all_flows = {}
+            self._active_tcp_flows = all_flows
+        flows = all_flows.get(peer_id)
+        if outbound:
+            flow_key = (version, src_ip, src_port, dst_ip, dst_port)
+            if flags & 0x04:
+                if flows is not None:
+                    flows.pop(flow_key, None)
+                return
+            if not (flags & 0x10):
+                return
+            rst_seq = ack
+        else:
+            flow_key = (version, dst_ip, dst_port, src_ip, src_port)
+            if flags & 0x04:
+                if flows is not None:
+                    flows.pop(flow_key, None)
+                return
+            seg_len = payload_len + (1 if (flags & 0x03) else 0)
+            rst_seq = (seq + seg_len) & 0xFFFFFFFF
+        if flows is None:
+            flows = {}
+            all_flows[peer_id] = flows
+        elif flow_key not in flows and len(flows) >= 256:
+            flows.pop(next(iter(flows)))
+        flows[flow_key] = rst_seq
+
+    def _schedule_reset_peer_tcp_flows(self, peer_id: str) -> None:
+        if not getattr(self, "_active_tcp_flows", {}).get(peer_id):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        loop.create_task(self._reset_peer_tcp_flows(peer_id))
+
+    async def _reset_peer_tcp_flows(self, peer_id: str) -> None:
+        all_flows = getattr(self, "_active_tcp_flows", None)
+        if not all_flows:
+            return
+        flows = all_flows.pop(peer_id, None)
+        if not flows:
+            return
+        for (version, local_ip, local_port, remote_ip, remote_port), rst_seq in flows.items():
+            rst = build_tcp_reset_for_flow(
+                version, local_ip, local_port, remote_ip, remote_port, rst_seq,
+            )
+            try:
+                await self._write_tun(rst, peer_id)
+            except Exception as exc:
+                LOG.debug("Could not write disconnect TCP reset to TUN for %s: %s", peer_id, exc)
+
     async def _tun_loop(self) -> None:
         immediate_packets = 0
         while True:
@@ -1898,6 +1967,7 @@ class Server:
             peer_id = self._peer_for_packet(packet)
             writer = self.direct_writers.get(peer_id) if peer_id else None
             if writer is not None and peer_id is not None:
+                self._track_tcp_flow(peer_id, packet, outbound=True)
                 self._queue_peer_data(peer_id, writer, packet)
             else:
                 dest_peer = self._destination_peer(packet)
@@ -2061,6 +2131,7 @@ class Server:
         # packets on the existing queue until it drains.
         if self.tun.fd is None:
             raise RuntimeError("TUN interface is closed")
+        self._track_tcp_flow(peer_id, packet, outbound=False)
         if self._tun_receive_queue.empty():
             try:
                 written = os.write(self.tun.fd, packet)
