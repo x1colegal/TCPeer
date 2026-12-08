@@ -2,6 +2,12 @@
 
 All notable changes to TCPeer are documented in this file.
 
+## [1.0-beta.123] - 2026-12-08
+
+### Fixed
+- Keep continuous `PING`/`PONG` liveness readers on Android `endpointMappingSockets` instead of only reading every 15s, and refresh lost ports in place without dropping the port pool (`TcpPeerVpnService.kt`).
+- Keep continuous `PING`/`PONG` readers on Linux `endpoint_mapping` sockets (`server.py`) and preserve `IPv4-Port-Pool`/`IPv6-Port-Pool` and primary `Mapped-IPv*-Port` when refreshing individual ports.
+
 ## [1.0-beta.122] - 2026-12-01
 
 ### Fixed

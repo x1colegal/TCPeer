@@ -977,47 +977,106 @@ class Server:
             LOG.warning("Coordinator DNS has no %s address; that family cannot be advertised", family_name)
         return None
 
-    async def _endpoint_mapping_loop(self) -> None:
-        """Keep NAT state entries active and refresh endpoint mappings if they close."""
-        async def probe_one(
-            family: socket.AddressFamily,
-            local_port: int,
-            reader: asyncio.StreamReader,
-            writer: asyncio.StreamWriter,
-        ) -> None:
-            try:
+    @staticmethod
+    def _upsert_port_pool(
+        pool: list[tuple[int, int]],
+        local_port: int,
+        public_port: int,
+    ) -> list[tuple[int, int]]:
+        updated = [(lp, public_port if lp == local_port else pp) for lp, pp in pool]
+        if not any(lp == local_port for lp, _ in updated):
+            updated.append((local_port, public_port))
+        return updated
+
+    async def _maintain_endpoint_mapping(
+        self,
+        family: socket.AddressFamily,
+        local_port: int,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        last_pong = time.monotonic()
+
+        async def read_loop() -> None:
+            nonlocal last_pong
+            while not writer.is_closing():
+                message = await read_control(reader)
+                if message.command == "PING":
+                    writer.write(ControlMessage("PONG", dict(message.fields)).encode())
+                    await writer.drain()
+                elif message.command == "PONG":
+                    last_pong = time.monotonic()
+
+        async def ping_loop() -> None:
+            while not writer.is_closing():
+                await asyncio.sleep(15)
                 if writer.is_closing():
-                    raise ConnectionError("mapping writer is closing")
+                    return
+                sent_at = time.monotonic()
                 writer.write(ControlMessage("PING", {}).encode())
                 await writer.drain()
-                reply = await asyncio.wait_for(read_control(reader), timeout=10)
-                if reply.command == "PING":
-                    writer.write(ControlMessage("PONG", dict(reply.fields)).encode())
-                    await writer.drain()
-                    await asyncio.wait_for(read_control(reader), timeout=10)
-            except (ConnectionError, OSError, TimeoutError, ProtocolError, asyncio.IncompleteReadError) as exc:
+                await asyncio.sleep(10)
+                if last_pong < sent_at:
+                    raise TimeoutError("liveness timeout")
+
+        read_task = asyncio.create_task(read_loop())
+        ping_task = asyncio.create_task(ping_loop())
+        try:
+            done, pending = await asyncio.wait(
+                {read_task, ping_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            for task in done:
+                exc = task.exception()
+                if exc is not None:
+                    raise exc
+            if self._endpoint_mapping_writers.get((family, local_port)) == (reader, writer):
+                raise ConnectionError("mapping closed")
+        except asyncio.CancelledError:
+            read_task.cancel()
+            ping_task.cancel()
+            await asyncio.gather(read_task, ping_task, return_exceptions=True)
+            raise
+        except (ConnectionError, OSError, TimeoutError, ProtocolError, asyncio.IncompleteReadError) as exc:
+            if self._endpoint_mapping_writers.get((family, local_port)) == (reader, writer):
                 LOG.warning(
                     "%s endpoint mapping lost (port=%s): %s; refreshing",
                     "IPv6" if family == socket.AF_INET6 else "IPv4",
                     local_port,
                     exc or "liveness timeout",
                 )
-                if self._endpoint_mapping_writers.get((family, local_port)) == (reader, writer):
-                    self._endpoint_mapping_writers.pop((family, local_port), None)
+                self._endpoint_mapping_writers.pop((family, local_port), None)
                 _close_with_reset(writer)
                 asyncio.create_task(self._refresh_endpoint_mapping(family, local_port))
 
-        while True:
-            await asyncio.sleep(15)
-            entries = list(self._endpoint_mapping_writers.items())
-            if entries:
-                await asyncio.gather(
-                    *(
-                        probe_one(family, local_port, reader, writer)
-                        for (family, local_port), (reader, writer) in entries
-                    ),
-                    return_exceptions=True,
-                )
+    async def _endpoint_mapping_loop(self) -> None:
+        """Keep NAT state entries active and refresh endpoint mappings if they close."""
+        tasks: dict[tuple[socket.AddressFamily, int, int], asyncio.Task] = {}
+        try:
+            while True:
+                current: dict[tuple[socket.AddressFamily, int, int], tuple[asyncio.StreamReader, asyncio.StreamWriter]] = {}
+                for (family, local_port), (reader, writer) in list(self._endpoint_mapping_writers.items()):
+                    key = (family, local_port, id(writer))
+                    current[key] = (reader, writer)
+                    existing = tasks.get(key)
+                    if existing is None or existing.done():
+                        tasks[key] = asyncio.create_task(
+                            self._maintain_endpoint_mapping(family, local_port, reader, writer)
+                        )
+                for key in list(tasks):
+                    if key not in current:
+                        task = tasks.pop(key)
+                        if not task.done():
+                            task.cancel()
+                await asyncio.sleep(1)
+        except asyncio.CancelledError:
+            for task in tasks.values():
+                task.cancel()
+            await asyncio.gather(*tasks.values(), return_exceptions=True)
+            raise
 
     async def _refresh_endpoint_mapping(self, family: socket.AddressFamily, local_port: int | None = None) -> None:
         if not self._coordinator_writer or self._coordinator_writer.is_closing():
@@ -1026,15 +1085,29 @@ class Server:
         if not observed:
             return
         address, port = observed
+        effective_port = local_port if local_port is not None else self.config.direct_port
         if family == socket.AF_INET:
             self._registered_ipv4 = address
-            self._registered_port_ipv4 = port
+            if effective_port == self.config.direct_port or self._registered_port_ipv4 is None:
+                self._registered_port_ipv4 = port
+            self._ipv4_port_pool = self._upsert_port_pool(
+                self._ipv4_port_pool,
+                effective_port,
+                port,
+            )
         else:
             self._registered_ipv6 = address
-            self._registered_port_ipv6 = port
+            if effective_port == self.config.direct_port or self._registered_port_ipv6 is None:
+                self._registered_port_ipv6 = port
+            self._ipv6_port_pool = self._upsert_port_pool(
+                self._ipv6_port_pool,
+                effective_port,
+                port,
+            )
         LOG.info(
-            "Refreshed endpoint mapping %s: %s:%s",
+            "Refreshed endpoint mapping %s (local_port=%s): %s:%s",
             "IPv6" if family == socket.AF_INET6 else "IPv4",
+            effective_port,
             address,
             port,
         )
@@ -1056,6 +1129,8 @@ class Server:
                 "Overlay-IPv4": overlay_ipv4,
                 "Overlay-IPv6": overlay_ipv6,
                 "IPv4-Connect-Ms": str(self._ipv4_connect_ms or ""),
+                "IPv4-Port-Pool": self._format_port_pool(self._ipv4_port_pool),
+                "IPv6-Port-Pool": self._format_port_pool(self._ipv6_port_pool),
             }).encode())
             await self._coordinator_writer.drain()
         except (ConnectionError, OSError):

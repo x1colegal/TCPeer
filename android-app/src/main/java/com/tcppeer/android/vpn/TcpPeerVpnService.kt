@@ -124,8 +124,8 @@ class TcpPeerVpnService : VpnService() {
     @Volatile private var coordClockOffsetMs: Long? = null
     @Volatile private var ipv4ConnectMs: Long? = null
     private val activeDirectPorts = ConcurrentHashMap<DirectFamily, Int>()
-    private val ipv4PortPool = mutableListOf<Pair<Int, Int>>()
-    private val ipv6PortPool = mutableListOf<Pair<Int, Int>>()
+    private val ipv4PortPool = java.util.Collections.synchronizedList(mutableListOf<Pair<Int, Int>>())
+    private val ipv6PortPool = java.util.Collections.synchronizedList(mutableListOf<Pair<Int, Int>>())
     private val connectionGeneration = AtomicLong(0)
     private val pendingTppPings = ConcurrentHashMap<Long, Pair<String, Long>>()
     private val directListeners = mutableMapOf<DirectFamily, ServerSocket>()
@@ -618,7 +618,25 @@ class TcpPeerVpnService : VpnService() {
         var advertisedIpv4 = ""
         var advertisedIpv6 = ""
 
-        fun registerCurrentEndpoints() {
+        fun upsertPortPool(
+            pool: MutableList<Pair<Int, Int>>,
+            localPort: Int,
+            publicPort: Int,
+        ) {
+            synchronized(pool) {
+                val idx = pool.indexOfFirst { it.first == localPort }
+                if (idx >= 0) {
+                    pool[idx] = localPort to publicPort
+                } else {
+                    pool.add(localPort to publicPort)
+                }
+            }
+        }
+
+        fun formatPortPool(pool: List<Pair<Int, Int>>): String =
+            synchronized(pool) { pool.joinToString(",") { "${it.first}:${it.second}" } }
+
+        fun buildRegisterMessage(): ControlMessage {
             advertisedIpv4 = endpointIpv4?.address.orEmpty()
             advertisedIpv6 = endpointIpv6?.address.orEmpty()
             val mappedIpv4Port = endpointIpv4?.port
@@ -631,7 +649,7 @@ class TcpPeerVpnService : VpnService() {
             } else null
             activeLocalIpv4 = localIpv4Address?.hostAddress
             activeLocalIpv6 = localIpv6Address?.hostAddress?.substringBefore('%')
-            writeCoordinatorControl(controlOutput, ControlMessage("REGISTER", linkedMapOf(
+            return ControlMessage("REGISTER", linkedMapOf(
                 "Peer-ID" to config.peerId,
                 "Device-Name" to config.deviceName,
                 "IPv4" to advertisedIpv4,
@@ -645,9 +663,13 @@ class TcpPeerVpnService : VpnService() {
                 "Role" to "Client",
                 "Platform" to "Android",
                 "IPv4-Connect-Ms" to (ipv4ConnectMs?.toString() ?: ""),
-                "IPv4-Port-Pool" to ipv4PortPool.joinToString(",") { "${it.first}:${it.second}" },
-                "IPv6-Port-Pool" to ipv6PortPool.joinToString(",") { "${it.first}:${it.second}" },
-            )))
+                "IPv4-Port-Pool" to formatPortPool(ipv4PortPool),
+                "IPv6-Port-Pool" to formatPortPool(ipv6PortPool),
+            ))
+        }
+
+        fun registerCurrentEndpoints() {
+            writeCoordinatorControl(controlOutput, buildRegisterMessage())
             readExpectedControl(controlInput, controlOutput, "ENDPOINT-INFO", "registration")
         }
 
@@ -903,30 +925,107 @@ class TcpPeerVpnService : VpnService() {
                 )
             }
             val endpointMappingKeepaliveJob = launch(Dispatchers.IO) {
-                while (isActive) {
-                    delay(15_000)
-                    coroutineScope {
+                val maintained = ConcurrentHashMap<Pair<DirectFamily, Int>, Pair<Socket, Job>>()
+                try {
+                    while (isActive) {
                         endpointMappingSockets.entries.forEach { (key, socket) ->
-                            launch(Dispatchers.IO) {
-                                try {
-                                    TcpPeerProtocol.writeControl(socket.getOutputStream(), ControlMessage("PING"))
-                                    socket.soTimeout = 10_000
-                                    val reply = TcpPeerProtocol.readControl(socket.getInputStream())
-                                    if (reply.command == "PING") {
-                                        TcpPeerProtocol.writeControl(
-                                            socket.getOutputStream(),
-                                            ControlMessage("PONG", reply.fields),
-                                        )
-                                        TcpPeerProtocol.readControl(socket.getInputStream())
+                            val current = maintained[key]
+                            if (current == null || current.first !== socket || !current.second.isActive) {
+                                current?.second?.cancel()
+                                val job = launch(Dispatchers.IO) {
+                                    val lastPongMs = java.util.concurrent.atomic.AtomicLong(android.os.SystemClock.elapsedRealtime())
+                                    try {
+                                        socket.soTimeout = 0
+                                        coroutineScope {
+                                            val readerJob = launch(Dispatchers.IO) {
+                                                val input = socket.getInputStream()
+                                                val output = socket.getOutputStream()
+                                                while (isActive) {
+                                                    val msg = TcpPeerProtocol.readControl(input)
+                                                    when (msg.command) {
+                                                        "PING" -> synchronized(socket) {
+                                                            TcpPeerProtocol.writeControl(output, ControlMessage("PONG", msg.fields))
+                                                        }
+                                                        "PONG" -> lastPongMs.set(android.os.SystemClock.elapsedRealtime())
+                                                    }
+                                                }
+                                            }
+                                            val pingJob = launch(Dispatchers.IO) {
+                                                val output = socket.getOutputStream()
+                                                while (isActive) {
+                                                    delay(15_000)
+                                                    val sentAt = android.os.SystemClock.elapsedRealtime()
+                                                    synchronized(socket) {
+                                                        TcpPeerProtocol.writeControl(output, ControlMessage("PING"))
+                                                    }
+                                                    delay(10_000)
+                                                    if (lastPongMs.get() < sentAt) {
+                                                        throw java.net.SocketTimeoutException("Endpoint mapping PONG timeout")
+                                                    }
+                                                }
+                                            }
+                                            try {
+                                                kotlinx.coroutines.selects.select<Unit> {
+                                                    readerJob.onJoin { }
+                                                    pingJob.onJoin { }
+                                                }
+                                            } finally {
+                                                readerJob.cancel()
+                                                pingJob.cancel()
+                                            }
+                                        }
+                                        if (endpointMappingSockets[key] === socket) {
+                                            throw java.io.EOFException("Endpoint mapping closed")
+                                        }
+                                    } catch (e: Throwable) {
+                                        if (e is CancellationException) throw e
+                                        if (endpointMappingSockets[key] === socket) {
+                                            Log.w(TAG, "Endpoint mapping keepalive failed for ${familyLabel(key.first)} port=${key.second}: ${e.message}; refreshing")
+                                            closeQuietly(socket)
+                                            endpointMappingSockets.remove(key, socket)
+                                            val refreshed = queryPublicEndpoint(
+                                                config,
+                                                key.first,
+                                                physicalNetwork,
+                                                bindPort = key.second,
+                                                maxAttempts = 3,
+                                            )
+                                            if (refreshed != null) {
+                                                if (key.first == DirectFamily.IPV4) {
+                                                    if (key.second == config.directPort || endpointIpv4 == null) {
+                                                        endpointIpv4 = refreshed
+                                                    }
+                                                    upsertPortPool(ipv4PortPool, key.second, refreshed.port)
+                                                } else {
+                                                    if (key.second == config.directPort || endpointIpv6 == null) {
+                                                        endpointIpv6 = refreshed
+                                                    }
+                                                    upsertPortPool(ipv6PortPool, key.second, refreshed.port)
+                                                }
+                                                runCatching {
+                                                    writeCoordinatorControl(controlOutput, buildRegisterMessage())
+                                                }.onFailure { regErr ->
+                                                    Log.w(TAG, "Failed to publish refreshed endpoint mapping: ${regErr.message}")
+                                                }
+                                            }
+                                        }
                                     }
-                                } catch (e: Throwable) {
-                                    Log.w(TAG, "Endpoint mapping keepalive failed for ${familyLabel(key.first)} port=${key.second}: ${e.message}")
-                                    closeQuietly(socket)
-                                    endpointMappingSockets.remove(key, socket)
                                 }
+                                maintained[key] = socket to job
                             }
                         }
+                        maintained.entries.removeIf { (key, entry) ->
+                            if (endpointMappingSockets[key] !== entry.first) {
+                                entry.second.cancel()
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        delay(1_000)
                     }
+                } finally {
+                    maintained.values.forEach { it.second.cancel() }
                 }
             }
             val coordinatorClockSyncJob = launch(Dispatchers.IO) {
