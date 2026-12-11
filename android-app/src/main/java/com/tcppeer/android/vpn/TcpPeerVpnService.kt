@@ -1946,16 +1946,29 @@ class TcpPeerVpnService : VpnService() {
     }
 
     private fun resolveCoordinatorAddresses(
-        host: String,
+        config: VpnConfiguration,
         physicalNetwork: Network?,
     ): List<InetAddress> {
-        val normalized = host.trim().removeSurrounding("[", "]")
-        require(normalized.isNotEmpty()) { "Coordinator DNS name or IP address is required" }
+        if (config.useCoordinatorIps) {
+            val result = mutableListOf<InetAddress>()
+            val ipv4 = config.coordinatorIpv4.trim()
+            val ipv6 = config.coordinatorIpv6.trim().removeSurrounding("[", "]")
+            if (ipv4.isNotEmpty()) {
+                result += InetAddress.getByName(ipv4)
+            }
+            if (ipv6.isNotEmpty()) {
+                result += InetAddress.getByName(ipv6)
+            }
+            require(result.isNotEmpty()) { "At least one Coordinator IPv4 or IPv6 address is required" }
+            return result
+        }
+        val normalized = config.coordinatorAddress.trim().removeSurrounding("[", "]")
+        require(normalized.isNotEmpty()) { "Coordinator DNS name is required" }
         return try {
             physicalNetwork?.getAllByName(normalized)?.toList()
                 ?: TransportPolicy.resolveTcpAddresses(normalized)
         } catch (error: java.net.UnknownHostException) {
-            throw IllegalArgumentException("Cannot resolve coordinator DNS name: $host", error)
+            throw IllegalArgumentException("Cannot resolve coordinator DNS name: ${config.coordinatorAddress}", error)
         }
     }
 
@@ -1986,7 +1999,7 @@ class TcpPeerVpnService : VpnService() {
         physicalNetwork: Network?,
     ): Socket {
         val resolved = resolveCoordinatorAddresses(
-            config.coordinatorAddress, physicalNetwork,
+            config, physicalNetwork,
         )
         val ipv6Addresses = resolved.filterIsInstance<Inet6Address>()
         // Enforce TCPeer's no-IPv4-fallback policy: when local IPv6 and
@@ -2051,7 +2064,7 @@ class TcpPeerVpnService : VpnService() {
             endpointMappingSockets.remove(family to targetPort)?.let(::closeQuietly)
         }
         val addresses = resolveCoordinatorAddresses(
-            config.coordinatorAddress, physicalNetwork,
+            config, physicalNetwork,
         ).filter {
             (family == DirectFamily.IPV6 && it is Inet6Address) ||
                 (family == DirectFamily.IPV4 && it is Inet4Address)
@@ -2395,14 +2408,18 @@ class TcpPeerVpnService : VpnService() {
             .setBlocking(true)
             .addAddress(ipv4.address, ipv4.prefixLength)
             .addAddress(ipv6.address, ipv6.prefixLength)
-        if (!config.useExitNode) {
+        val effectiveUseExitNode = config.useExitNode && ipv6.routerLifetimeSeconds > 0
+        if (config.useExitNode && ipv6.routerLifetimeSeconds == 0) {
+            Log.i(TAG, "Exit Node disabled internet forwarding (router_lifetime=0); keeping PeerNet routes only")
+        }
+        if (!effectiveUseExitNode) {
             builder
                 .addRoute(networkAddress(ipv4.address, ipv4.prefixLength), ipv4.prefixLength)
                 .addRoute(ipv6.prefix, ipv6.prefixLength)
         }
-        preserveLocalNetworkAccess(builder, ipv4.address, ipv6.address, config.useExitNode)
+        preserveLocalNetworkAccess(builder, ipv4.address, ipv6.address, effectiveUseExitNode)
         excludeAndroidAuto(builder)
-        if (config.useExitNode) {
+        if (effectiveUseExitNode) {
             (ipv4.dns + ipv6.dns).distinctBy { it.hostAddress }.forEach(builder::addDnsServer)
         }
         return builder.establish()

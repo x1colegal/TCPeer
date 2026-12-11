@@ -242,7 +242,10 @@ class Client(Server):
         self._overlay_ipv4_prefix, self._overlay_ipv6_prefix = ack.prefix_length, slaac.prefix.prefixlen
         self._active_server_ipv6 = slaac.address
         self.tun.configure(str(ack.address), ack.prefix_length, str(slaac.address), slaac.prefix.prefixlen)
-        self._configure_routes(ack.server, slaac.prefix, tuple(ack.dns) + tuple(slaac.dns))
+        use_exit_node = self.config.use_exit_node and slaac.router_lifetime > 0
+        if self.config.use_exit_node and slaac.router_lifetime == 0:
+            LOG.info("Exit Node disabled internet forwarding (router_lifetime=0); keeping PeerNet routes only")
+        self._configure_routes(ack.server, slaac.prefix, tuple(ack.dns) + tuple(slaac.dns), use_exit_node=use_exit_node)
         self.host_isolation.apply(slaac.prefix, slaac.address)
         self._configured.set()
         if self._coordinator_writer is not None:
@@ -250,7 +253,7 @@ class Client(Server):
                 "Action": "Overlay-Update", "Overlay-IPv4": str(ack.address), "Overlay-IPv6": str(slaac.address),
             }).encode())
             await self._coordinator_writer.drain()
-        LOG.info("PeerNet addresses configured IPv4=%s/%s IPv6=%s/%s use_exit_node=%s", ack.address, ack.prefix_length, slaac.address, slaac.prefix.prefixlen, self.config.use_exit_node)
+        LOG.info("PeerNet addresses configured IPv4=%s/%s IPv6=%s/%s use_exit_node=%s", ack.address, ack.prefix_length, slaac.address, slaac.prefix.prefixlen, use_exit_node)
 
     async def _after_direct_data(self, peer_id: str) -> None:
         if peer_id != self.config.target_peer:
@@ -284,22 +287,29 @@ class Client(Server):
         except OSError:
             LOG.warning("Could not remove stale PeerNet route %s", network)
 
-    def _configure_routes(self, ipv4_router, ipv6_prefix, dns: tuple[str, ...]) -> None:
+    def _configure_routes(self, ipv4_router, ipv6_prefix, dns: tuple[str, ...], *, use_exit_node: bool | None = None) -> None:
+        effective_exit = self.config.use_exit_node if use_exit_node is None else use_exit_node
         routes = [("ip", "route", "replace", str(ipaddress.ip_network(f"{self._overlay_ipv4}/{self._overlay_ipv4_prefix}", strict=False)), "dev", self.tun.name), ("ip", "-6", "route", "replace", str(ipv6_prefix), "dev", self.tun.name)]
-        if self.config.use_exit_node:
-            for family, _kind, _protocol, _name, endpoint in socket.getaddrinfo(
-                self.config.coordinator_address, self.config.coordinator_port,
-                type=socket.SOCK_STREAM,
-            ):
-                if family in self._upstream_routes:
-                    self._prepare_remote_route(str(endpoint[0]), family)
+        if effective_exit:
+            if getattr(self.config, "coordinator_use_ips", False):
+                if getattr(self.config, "coordinator_ipv4", None) and socket.AF_INET in self._upstream_routes:
+                    self._prepare_remote_route(str(self.config.coordinator_ipv4), socket.AF_INET)
+                if getattr(self.config, "coordinator_ipv6", None) and socket.AF_INET6 in self._upstream_routes:
+                    self._prepare_remote_route(str(self.config.coordinator_ipv6).strip("[]"), socket.AF_INET6)
+            else:
+                for family, _kind, _protocol, _name, endpoint in socket.getaddrinfo(
+                    self.config.coordinator_address, self.config.coordinator_port,
+                    type=socket.SOCK_STREAM,
+                ):
+                    if family in self._upstream_routes:
+                        self._prepare_remote_route(str(endpoint[0]), family)
             routes += [
                 ("ip", "route", "replace", "default", "via", str(ipv4_router), "dev", self.tun.name, "metric", "1"),
                 ("ip", "-6", "route", "replace", "default", "dev", self.tun.name, "metric", "1"),
             ]
         for command in routes:
             subprocess.run(command, check=True, capture_output=True, text=True)
-        if self.config.use_exit_node and dns:
+        if effective_exit and dns:
             try:
                 subprocess.run(("resolvectl", "dns", self.tun.name, *dns), check=False, capture_output=True, text=True)
                 subprocess.run(("resolvectl", "domain", self.tun.name, "~."), check=False, capture_output=True, text=True)

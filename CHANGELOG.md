@@ -2,6 +2,17 @@
 
 All notable changes to TCPeer are documented in this file.
 
+## [1.0-beta.124] - 2026-12-10
+
+### Added
+- Enforce DNS-only resolution for the Coordinator hostname by default, and add a **"Use IPv4/IPv6 Coordinator Addresses"** `SettingsSwitchCard` toggle in Android (`MainActivity.kt`, `VpnConfiguration.kt`, `TcpPeerVpnService.kt`) and Linux (`config.py`, `configurator.py`, `transport.py`) with separate IPv4 and IPv6 fields where leaving either blank skips that address family.
+- Support multiple simultaneous Client, Exit Node, and Coordinator instances on Linux (`tcppeer-server@.service`, `tcppeer-client@.service`, `tcppeer-coordinator@.service`, `--instance` in `cli.py`, per-TUN `admin_socket` and isolated per-TUN nftables tables in `exit_node.py`).
+- Advertise `router_lifetime = 0` in IPv6 RAs when Exit Node internet forwarding is disabled (`exit_node.enabled = false`), instructing Linux and Android clients to keep PeerNet overlay routes only without sending default internet traffic through the tunnel.
+- Allow customizing the IPv6 fallback `/64` prefix (including GUA prefixes) and the IPv4 fallback subnet (restricted to private RFC 1918 ranges) in `config.py` and `configurator.py`.
+
+### Fixed
+- Exclude all `tcppeer*` TUN interfaces in `discover_direct_ipv4` and `discover_direct_ipv6` (`server.py`) so multi-instance clients do not bind to another instance's overlay address.
+
 ## [1.0-beta.123] - 2026-12-08
 
 ### Fixed

@@ -124,7 +124,7 @@ class Coordinator:
             self.admin_server.close()
             await self.admin_server.wait_closed()
             self.admin_server = None
-            Path("/run/tcppeer/coordinator-admin.sock").unlink(missing_ok=True)
+            self.config.effective_admin_socket().unlink(missing_ok=True)
 
         for server in self.servers:
             server.close()
@@ -454,7 +454,7 @@ class Coordinator:
             await self.send(peer.writer, "ERROR", Reason=f"unexpected command: {message.command}")
 
     async def _start_admin_listener(self) -> None:
-        admin_socket = Path("/run/tcppeer/coordinator-admin.sock")
+        admin_socket = self.config.effective_admin_socket()
         admin_socket.parent.mkdir(parents=True, exist_ok=True)
         admin_socket.unlink(missing_ok=True)
 

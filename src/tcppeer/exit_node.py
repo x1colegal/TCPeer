@@ -61,15 +61,18 @@ class ExitNodeError(RuntimeError):
     """Raised when exit-node forwarding cannot be configured."""
 
 
+def _table_suffix(interface: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_]", "_", interface)
+
+
 class HostIpv6Isolation:
     """Block PeerNet access to this host's exact non-TUN IPv6 addresses."""
-
-    TABLE = ("inet", "tcppeer_input")
 
     def __init__(self, interface: str):
         if not _INTERFACE.fullmatch(interface):
             raise ExitNodeError("invalid TUN interface name for nftables")
         self.interface = interface
+        self.table_name = f"tcppeer_input_{_table_suffix(interface)}"
 
     def apply(
         self,
@@ -100,7 +103,7 @@ class HostIpv6Isolation:
                 f'    iifname != "{self.interface}" iifname != "lo" ip6 daddr {overlay_prefix} '
                 "counter drop\n"
             )
-        rules = f'''table inet tcppeer_input {{
+        rules = f'''table inet {self.table_name} {{
   chain input {{
     type filter hook input priority filter; policy accept;
 {drop}  }}
@@ -119,28 +122,36 @@ class HostIpv6Isolation:
             ) from exc
 
     def close(self) -> None:
-        family, table = self.TABLE
-        subprocess.run(
-            ("nft", "delete", "table", family, table),
-            capture_output=True, check=False,
-        )
+        tables = (self.table_name, "tcppeer_input") if self.interface == "tcppeer0" else (self.table_name,)
+        for table in tables:
+            try:
+                subprocess.run(
+                    ("nft", "delete", "table", "inet", table),
+                    capture_output=True, check=False,
+                )
+            except FileNotFoundError:
+                return
 
 
 class ExitNodeFirewall:
     """Own isolated nftables tables and routes for one TCPeer TUN."""
-
-    TABLES = (
-        ("inet", "tcppeer_input"),
-        ("inet", "tcppeer_forward"),
-        ("ip", "tcppeer_nat44"),
-        ("ip6", "tcppeer_nat66"),
-    )
 
     def __init__(self, config: ServerConfig, interface: str):
         if not _INTERFACE.fullmatch(interface):
             raise ExitNodeError("invalid TUN interface name for nftables")
         self.config = config
         self.interface = interface
+        suffix = _table_suffix(interface)
+        self._input_table = f"tcppeer_input_{suffix}"
+        self._forward_table = f"tcppeer_forward_{suffix}"
+        self._nat44_table = f"tcppeer_nat44_{suffix}"
+        self._nat66_table = f"tcppeer_nat66_{suffix}"
+        self.tables = (
+            ("inet", self._input_table),
+            ("inet", self._forward_table),
+            ("ip", self._nat44_table),
+            ("ip6", self._nat66_table),
+        )
         self.nat66_enabled = config.nat66
         self.ipv6_overlay_prefix = config.ipv6_prefix
         self.ipv6_overlay_address = config.server_ipv6
@@ -224,8 +235,8 @@ class ExitNodeFirewall:
             flow_rules = f'''    iifname "{tun}" oifname != "{tun}" ct state established,related flow add @fastpath
     iifname != "{tun}" oifname "{tun}" ct state established,related flow add @fastpath
 '''
-        sections = ['''table inet tcppeer_input {
-  chain input {
+        sections = [f'''table inet {self._input_table} {{
+  chain input {{
     type filter hook input priority filter; policy accept;
 ''' + local_input_drop + overlay_input_drop + '''\
     meta l4proto { tcp, udp } accept
@@ -234,7 +245,7 @@ class ExitNodeFirewall:
 }''']
         if not self.config.exit_node_enabled:
             return "\n\n".join(sections) + "\n"
-        sections.append(f'''table inet tcppeer_forward {{
+        sections.append(f'''table inet {self._forward_table} {{
 {flowtable}  chain forward {{
     type filter hook forward priority filter; policy accept;
 {flow_rules}
@@ -248,14 +259,14 @@ class ExitNodeFirewall:
             if nat44_route is not None:
                 device, source = nat44_route
                 nat44_rule = f'iifname "{tun}" oifname "{device}" snat to {source}'
-            sections.append(f'''table ip tcppeer_nat44 {{
+            sections.append(f'''table ip {self._nat44_table} {{
   chain postrouting {{
     type nat hook postrouting priority srcnat; policy accept;
     {nat44_rule}
   }}
 }}''')
         if self.nat66_enabled:
-            sections.append(f'''table ip6 tcppeer_nat66 {{
+            sections.append(f'''table ip6 {self._nat66_table} {{
   chain postrouting {{
     type nat hook postrouting priority srcnat; policy accept;
     iifname "{tun}" oifname != "{tun}" masquerade
@@ -345,7 +356,7 @@ class ExitNodeFirewall:
             table = str(chain.get("table"))
             name = str(chain.get("name"))
             priority = chain.get("prio", chain.get("priority", 0))
-            if priority not in {0, "filter"} or table == "tcppeer_input":
+            if priority not in {0, "filter"} or table.startswith("tcppeer_input"):
                 continue
             if family not in {"ip", "ip6", "inet"}:
                 continue
@@ -373,8 +384,19 @@ class ExitNodeFirewall:
                 raise ExitNodeError(f"cannot open host TCP/UDP/ICMP input: {exc.stderr.strip()}") from exc
 
     def _delete_tables(self) -> None:
-        for family, table in self.TABLES:
-            subprocess.run(("nft", "delete", "table", family, table), capture_output=True, check=False)
+        tables = list(self.tables)
+        if self.interface == "tcppeer0":
+            tables.extend((
+                ("inet", "tcppeer_input"),
+                ("inet", "tcppeer_forward"),
+                ("ip", "tcppeer_nat44"),
+                ("ip6", "tcppeer_nat66"),
+            ))
+        for family, table in tables:
+            try:
+                subprocess.run(("nft", "delete", "table", family, table), capture_output=True, check=False)
+            except FileNotFoundError:
+                return
 
     @staticmethod
     def _run(command: tuple[str, ...]) -> None:

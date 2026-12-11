@@ -26,6 +26,7 @@ class SlaacLease:
     address: ipaddress.IPv6Address
     prefix: ipaddress.IPv6Network
     dns: tuple[str, ...]
+    router_lifetime: int = 1800
 
 
 def transaction_id() -> int:
@@ -96,6 +97,7 @@ def router_solicitation() -> bytes:
 def parse_ra(packet: bytes, interface_id: int) -> SlaacLease | None:
     if len(packet) < 56 or packet[0] >> 4 != 6 or packet[6] != 58 or packet[40] != 134:
         return None
+    router_lifetime = struct.unpack_from("!H", packet, 46)[0]
     prefix = None
     dns: list[str] = []
     offset = 56
@@ -112,4 +114,4 @@ def parse_ra(packet: bytes, interface_id: int) -> SlaacLease | None:
     if prefix is None:
         return None
     address = ipaddress.IPv6Address(int(prefix.network_address) | (interface_id & ((1 << 64) - 1)))
-    return SlaacLease(address, prefix, tuple(dns))
+    return SlaacLease(address, prefix, tuple(dns), router_lifetime)

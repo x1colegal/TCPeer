@@ -103,3 +103,4 @@ def test_server_keeps_pd_until_three_consecutive_failures() -> None:
             assert server._pd_active is False
 
     asyncio.run(run())
+

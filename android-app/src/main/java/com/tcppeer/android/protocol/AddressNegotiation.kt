@@ -22,6 +22,7 @@ data class SlaacConfiguration(
     val prefix: Inet6Address,
     val prefixLength: Int,
     val dns: List<Inet6Address>,
+    val routerLifetimeSeconds: Int = 1800,
 )
 
 object AddressNegotiation {
@@ -134,6 +135,7 @@ object AddressNegotiation {
             (packet[6].toInt() and 0xFF) != 58 ||
             (packet[40].toInt() and 0xFF) != 134
         ) return null
+        val routerLifetime = ByteBuffer.wrap(packet, 46, 2).order(ByteOrder.BIG_ENDIAN).short.toInt() and 0xFFFF
         var prefix: ByteArray? = null
         var prefixLength = 0
         val dns = mutableListOf<Inet6Address>()
@@ -161,7 +163,7 @@ object AddressNegotiation {
         if (prefixLength != 64) return null
         val address = prefixBytes.copyOf()
         ByteBuffer.wrap(address).order(ByteOrder.BIG_ENDIAN).putLong(8, interfaceId)
-        return SlaacConfiguration(inet6(address), inet6(prefixBytes), prefixLength, dns)
+        return SlaacConfiguration(inet6(address), inet6(prefixBytes), prefixLength, dns, routerLifetime)
     }
 
     fun isRouterAdvertisement(packet: ByteArray): Boolean =

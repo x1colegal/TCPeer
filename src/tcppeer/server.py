@@ -112,7 +112,7 @@ def discover_direct_ipv4(excluded_interfaces: set[str] | None = None) -> str | N
     probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         for _index, name in socket.if_nameindex():
-            if name in excluded or name.startswith(("lo", "tun", "tap", "tailscale", "docker", "veth")):
+            if name in excluded or name.startswith(("lo", "tun", "tap", "tailscale", "docker", "veth", "tcppeer")):
                 continue
             request = struct.pack("256s", name.encode("ascii", "ignore")[:15])
             try:
@@ -159,7 +159,7 @@ def discover_direct_ipv6(excluded_interfaces: set[str] | None = None) -> str | N
         if len(fields) != 6:
             continue
         raw, _index, _prefix, _scope, flags, name = fields
-        if name in excluded or name.startswith(("lo", "tun", "tap", "tailscale", "docker", "veth")):
+        if name in excluded or name.startswith(("lo", "tun", "tap", "tailscale", "docker", "veth", "tcppeer")):
             continue
         try:
             address = str(ipaddress.IPv6Address(int(raw, 16)))
@@ -552,6 +552,15 @@ class Server:
         self._registered_port_ipv4 = self._direct_port_for(socket.AF_INET) if self._registered_ipv4 else None
         return current_ipv4, current_ipv6
 
+    async def _resolve_coordinator_endpoints(self):
+        return await resolve_tcp_endpoints(
+            self.config.coordinator_address,
+            self.config.coordinator_port,
+            use_ips=getattr(self.config, "coordinator_use_ips", False),
+            ipv4=getattr(self.config, "coordinator_ipv4", None),
+            ipv6=getattr(self.config, "coordinator_ipv6", None),
+        )
+
     async def _open_coordinator_ipv6_connection(
         self,
         local_ipv6: str,
@@ -560,10 +569,7 @@ class Server:
         """Try opening the main IPv6 coordinator connection on :7444 without closing it on success."""
         loop = asyncio.get_running_loop()
         try:
-            results = await resolve_tcp_endpoints(
-                self.config.coordinator_address,
-                self.config.coordinator_port,
-            )
+            results = await self._resolve_coordinator_endpoints()
         except OSError:
             return None
         for candidate_family, socktype, protocol, _name, address in results:
@@ -918,7 +924,7 @@ class Server:
         local_address = self._direct_bind_ipv6 if family == socket.AF_INET6 else self._direct_bind_ipv4
         local_address = local_address or ("::" if family == socket.AF_INET6 else "0.0.0.0")
         bind_port = target_port
-        results = await resolve_tcp_endpoints(self.config.coordinator_address, self.config.coordinator_port)
+        results = await self._resolve_coordinator_endpoints()
         loop = asyncio.get_running_loop()
         family_name = "IPv6" if family == socket.AF_INET6 else "IPv4"
         family_results = [item for item in results if item[0] == family]
@@ -1236,10 +1242,7 @@ class Server:
             self._pending_coordinator_connection = None
             return pending
         loop = asyncio.get_running_loop()
-        results = await resolve_tcp_endpoints(
-            self.config.coordinator_address,
-            self.config.coordinator_port,
-        )
+        results = await self._resolve_coordinator_endpoints()
         # Enforce TCPeer's no-IPv4-fallback policy: whenever this host has a
         # usable local IPv6 address and the coordinator resolves to IPv6, only
         # attempt IPv6 and never fall back to IPv4.
@@ -1798,7 +1801,7 @@ class Server:
             await writer.drain()
 
     async def _start_admin_listener(self) -> None:
-        admin_socket = Path("/run/tcppeer/server-admin.sock")
+        admin_socket = self.config.effective_admin_socket("server-admin.sock")
         admin_socket.parent.mkdir(parents=True, exist_ok=True)
         admin_socket.unlink(missing_ok=True)
 
@@ -2369,13 +2372,18 @@ class Server:
         )
 
     def _ra_packet(self, destination: ipaddress.IPv6Address = ALL_NODES) -> bytes:
+        router_lifetime = (
+            self.config.router_lifetime_seconds
+            if self.config.exit_node_enabled
+            else 0
+        )
         return build_router_advertisement(
             self._active_server_ipv6,
             self._active_ipv6_prefix,
-            self.config.router_lifetime_seconds,
+            router_lifetime,
             self.config.preferred_lifetime_seconds,
             self.config.valid_lifetime_seconds,
-            self.dns,
+            self.dns if self.config.exit_node_enabled else (),
             destination,
         )
 

@@ -10,6 +10,68 @@ import sys
 from typing import Any
 
 
+_RFC1918_NETWORKS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+)
+
+
+def is_private_ipv4_subnet(subnet: ipaddress.IPv4Network) -> bool:
+    return any(subnet.subnet_of(net) for net in _RFC1918_NETWORKS)
+
+
+def is_valid_ipv6_fallback_prefix(prefix: ipaddress.IPv6Network) -> bool:
+    if prefix.prefixlen != 64:
+        return False
+    return not (
+        prefix.is_multicast
+        or prefix.is_link_local
+        or prefix.is_loopback
+        or prefix.is_unspecified
+    )
+
+
+def _validate_coordinator_settings(
+    address: str,
+    use_ips: bool,
+    ipv4: str | None,
+    ipv6: str | None,
+) -> None:
+    if use_ips:
+        if not ipv4 and not ipv6:
+            raise ConfigurationError("at least one of coordinator IPv4 or IPv6 is required when use_ips is enabled")
+        if ipv4:
+            try:
+                parsed4 = ipaddress.ip_address(ipv4.strip())
+            except ValueError as exc:
+                raise ConfigurationError(f"invalid coordinator IPv4 address: {ipv4}") from exc
+            if not isinstance(parsed4, ipaddress.IPv4Address):
+                raise ConfigurationError(f"coordinator.ipv4 must be an IPv4 address: {ipv4}")
+        if ipv6:
+            cleaned6 = ipv6.strip().strip("[]")
+            try:
+                parsed6 = ipaddress.ip_address(cleaned6)
+            except ValueError as exc:
+                raise ConfigurationError(f"invalid coordinator IPv6 address: {ipv6}") from exc
+            if not isinstance(parsed6, ipaddress.IPv6Address):
+                raise ConfigurationError(f"coordinator.ipv6 must be an IPv6 address: {ipv6}")
+        return
+
+    cleaned = address.strip()
+    if not cleaned:
+        raise ConfigurationError("coordinator DNS name is required")
+    if "://" in cleaned:
+        raise ConfigurationError("coordinator address must be a DNS name, not a URL")
+    try:
+        ipaddress.ip_address(cleaned.strip("[]"))
+    except ValueError:
+        return
+    raise ConfigurationError(
+        "coordinator.address only accepts a DNS name; enable coordinator.use_ips for literal IPv4/IPv6 addresses"
+    )
+
+
 class ConfigurationError(ValueError):
     """Raised when a TCPeer configuration is invalid."""
 
@@ -41,6 +103,14 @@ class CoordinatorConfig:
     max_message_size: int = 16384
     keepalive_seconds: int = 15
     state_db: Path = Path("/var/lib/tcppeer/coordinator/state.db")
+    admin_socket: Path | None = None
+
+    def effective_admin_socket(self) -> Path:
+        if self.admin_socket is not None:
+            return self.admin_socket
+        if self.port != 7443:
+            return Path(f"/run/tcppeer/coordinator-{self.port}-admin.sock")
+        return Path("/run/tcppeer/coordinator-admin.sock")
     @classmethod
     def from_file(cls, path: str | Path) -> "CoordinatorConfig":
         with Path(path).open("rb") as source:
@@ -61,6 +131,7 @@ class CoordinatorConfig:
             max_message_size=int(runtime.get("max_message_size", 16384)),
             keepalive_seconds=int(runtime.get("keepalive_seconds", 15)),
             state_db=Path(paths.get("state_db", "/var/lib/tcppeer/coordinator/state.db")),
+            admin_socket=Path(paths["admin_socket"]) if paths.get("admin_socket") else None,
         )
 
 
@@ -71,6 +142,9 @@ class ServerConfig:
     network: str
     peer_id: str
     secret: str
+    coordinator_use_ips: bool = False
+    coordinator_ipv4: str | None = None
+    coordinator_ipv6: str | None = None
     direct_ipv4: str | None = None
     direct_ipv6: str | None = None
     direct_port: int = 7444
@@ -89,6 +163,7 @@ class ServerConfig:
     valid_lifetime_seconds: int = 86400
     dns: tuple[str, ...] = ()
     state_db: Path = Path("/var/lib/tcppeer/server/state.db")
+    admin_socket: Path | None = None
     log_level: str = "INFO"
     target_peer: str | None = None
     exit_node_enabled: bool = True
@@ -96,13 +171,24 @@ class ServerConfig:
     nat66: bool = True
     software_flow_offload: bool = True
 
+    def effective_admin_socket(self, default_name: str = "server-admin.sock") -> Path:
+        if self.admin_socket is not None:
+            return self.admin_socket
+        if self.tun_name != "tcppeer0":
+            return Path(f"/run/tcppeer/{self.tun_name}-admin.sock")
+        return Path(f"/run/tcppeer/{default_name}")
+
     def __post_init__(self) -> None:
-        if not self.coordinator_address.strip():
-            raise ConfigurationError("coordinator DNS name or IP address is required")
-        if "://" in self.coordinator_address:
-            raise ConfigurationError("coordinator address must be a DNS name or IP address, not a URL")
+        _validate_coordinator_settings(
+            self.coordinator_address,
+            self.coordinator_use_ips,
+            self.coordinator_ipv4,
+            self.coordinator_ipv6,
+        )
         if not self.peer_id or any(ord(c) > 127 for c in self.peer_id):
             raise ConfigurationError("peer ID must be non-empty ASCII")
+        if not is_private_ipv4_subnet(self.ipv4_subnet):
+            raise ConfigurationError("IPv4 fallback subnet must be a private RFC 1918 network")
         if self.server_ipv4 not in self.ipv4_subnet:
             raise ConfigurationError("server IPv4 address is outside the IPv4 subnet")
         if self.pool_start not in self.ipv4_subnet or self.pool_end not in self.ipv4_subnet:
@@ -111,10 +197,10 @@ class ServerConfig:
             raise ConfigurationError("DHCP pool start is after its end")
         if self.server_ipv4 >= self.pool_start and self.server_ipv4 <= self.pool_end:
             raise ConfigurationError("DHCP pool contains the server IPv4 address")
+        if not is_valid_ipv6_fallback_prefix(self.ipv6_prefix):
+            raise ConfigurationError("SLAAC fallback prefix must be a unicast IPv6 /64 (ULA or GUA)")
         if self.server_ipv6 not in self.ipv6_prefix:
             raise ConfigurationError("server IPv6 address is outside the IPv6 prefix")
-        if self.ipv6_prefix.prefixlen != 64:
-            raise ConfigurationError("SLAAC requires an IPv6 /64 prefix")
         if not 576 <= self.mtu <= 65535:
             raise ConfigurationError("MTU must be between 576 and 65535")
 
@@ -131,10 +217,14 @@ class ServerConfig:
         paths = _table(data, "paths")
         runtime = _table(data, "runtime")
         exit_node = _table(data, "exit_node")
+        use_ips = bool(coordinator.get("use_ips", False))
         try:
             return cls(
-                coordinator_address=str(coordinator["address"]),
+                coordinator_address=str(coordinator.get("address", "") if use_ips else coordinator["address"]),
                 coordinator_port=_port(coordinator.get("port", 7443), "coordinator.port"),
+                coordinator_use_ips=use_ips,
+                coordinator_ipv4=(str(coordinator["ipv4"]).strip() or None) if coordinator.get("ipv4") else None,
+                coordinator_ipv6=(str(coordinator["ipv6"]).strip() or None) if coordinator.get("ipv6") else None,
                 network=str(identity["network"]),
                 peer_id=str(identity["peer_id"]),
                 secret=str(identity["secret"]),
@@ -156,6 +246,7 @@ class ServerConfig:
                 valid_lifetime_seconds=int(ipv6.get("valid_lifetime_seconds", 86400)),
                 dns=tuple(str(item) for item in ipv6.get("dns", [])),
                 state_db=Path(paths.get("state_db", "/var/lib/tcppeer/server/state.db")),
+                admin_socket=Path(paths["admin_socket"]) if paths.get("admin_socket") else None,
                 log_level=str(runtime.get("log_level", "INFO")).upper(),
                 target_peer=direct.get("target_peer") or None,
                 exit_node_enabled=bool(exit_node.get("enabled", True)),
@@ -179,6 +270,9 @@ class ClientConfig:
     peer_id: str
     secret: str
     target_peer: str
+    coordinator_use_ips: bool = False
+    coordinator_ipv4: str | None = None
+    coordinator_ipv6: str | None = None
     use_exit_node: bool = False
     direct_ipv4: str | None = None
     direct_ipv6: str | None = None
@@ -186,11 +280,23 @@ class ClientConfig:
     tun_name: str = "tcppeer0"
     mtu: int = 1400
     state_db: Path = Path("/var/lib/tcppeer/client/state.db")
+    admin_socket: Path | None = None
     log_level: str = "INFO"
 
+    def effective_admin_socket(self, default_name: str = "client-admin.sock") -> Path:
+        if self.admin_socket is not None:
+            return self.admin_socket
+        if self.tun_name != "tcppeer0":
+            return Path(f"/run/tcppeer/{self.tun_name}-admin.sock")
+        return Path(f"/run/tcppeer/{default_name}")
+
     def __post_init__(self) -> None:
-        if not self.coordinator_address.strip() or "://" in self.coordinator_address:
-            raise ConfigurationError("coordinator address must be a DNS name or IP address")
+        _validate_coordinator_settings(
+            self.coordinator_address,
+            self.coordinator_use_ips,
+            self.coordinator_ipv4,
+            self.coordinator_ipv6,
+        )
         if not self.peer_id or any(ord(c) > 127 for c in self.peer_id):
             raise ConfigurationError("peer ID must be non-empty ASCII")
         if not self.target_peer:
@@ -209,10 +315,14 @@ class ClientConfig:
         routing = _table(data, "routing")
         paths = _table(data, "paths")
         runtime = _table(data, "runtime")
+        use_ips = bool(coordinator.get("use_ips", False))
         try:
             return cls(
-                coordinator_address=str(coordinator["address"]),
+                coordinator_address=str(coordinator.get("address", "") if use_ips else coordinator["address"]),
                 coordinator_port=_port(coordinator.get("port", 7443), "coordinator.port"),
+                coordinator_use_ips=use_ips,
+                coordinator_ipv4=(str(coordinator["ipv4"]).strip() or None) if coordinator.get("ipv4") else None,
+                coordinator_ipv6=(str(coordinator["ipv6"]).strip() or None) if coordinator.get("ipv6") else None,
                 network=str(identity["network"]), peer_id=str(identity["peer_id"]),
                 secret=str(identity["secret"]), target_peer=str(direct["target_peer"]),
                 use_exit_node=bool(routing.get("use_exit_node", False)),
@@ -220,6 +330,7 @@ class ClientConfig:
                 direct_port=_port(direct.get("port", 7444), "direct.port"),
                 tun_name=str(interface.get("name", "tcppeer0")), mtu=int(interface.get("mtu", 1400)),
                 state_db=Path(paths.get("state_db", "/var/lib/tcppeer/client/state.db")),
+                admin_socket=Path(paths["admin_socket"]) if paths.get("admin_socket") else None,
                 log_level=str(runtime.get("log_level", "INFO")).upper(),
             )
         except KeyError as exc:

@@ -8,6 +8,8 @@ from datetime import datetime
 from pathlib import Path
 import sys
 
+from tcppeer.config import ConfigurationError, CoordinatorConfig
+
 DEFAULT_SOCKET = Path("/run/tcppeer/coordinator-admin.sock")
 
 
@@ -41,7 +43,9 @@ async def request(command: str, socket_path: Path) -> list[str]:
 
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description="Manage devices persisted by the TCPeer coordinator")
-    result.add_argument("--socket", type=Path, default=DEFAULT_SOCKET, help=argparse.SUPPRESS)
+    result.add_argument("--config", type=Path, help="coordinator config file (default: /etc/tcppeer/coordinator.toml)")
+    result.add_argument("--instance", help="named coordinator instance (e.g. '2' for coordinator-2.toml)")
+    result.add_argument("--socket", type=Path, help=argparse.SUPPRESS)
     commands = result.add_subparsers(dest="command", required=True)
     commands.add_parser("list", help="list all known devices")
     remove = commands.add_parser("remove", help="remove a known device by Peer-ID")
@@ -51,11 +55,25 @@ def parser() -> argparse.ArgumentParser:
     return result
 
 
+def _resolve_socket(args: argparse.Namespace) -> Path:
+    if args.socket is not None:
+        return args.socket
+    if args.config is not None:
+        return CoordinatorConfig.from_file(args.config).effective_admin_socket()
+    if args.instance:
+        return CoordinatorConfig.from_file(Path(f"/etc/tcppeer/coordinator-{args.instance}.toml")).effective_admin_socket()
+    default_cfg = Path("/etc/tcppeer/coordinator.toml")
+    if default_cfg.is_file():
+        return CoordinatorConfig.from_file(default_cfg).effective_admin_socket()
+    return DEFAULT_SOCKET
+
+
 def main() -> None:
     args = parser().parse_args()
     try:
+        socket_path = _resolve_socket(args)
         if args.command == "list":
-            lines = asyncio.run(request("LIST", args.socket))
+            lines = asyncio.run(request("LIST", socket_path))
             if not lines:
                 print("No known devices.")
                 return
@@ -75,9 +93,9 @@ def main() -> None:
                 print("Cancelled.")
                 return
         command = f"DELETE {args.network} {args.peer_id}" if args.network else f"DELETE-ID {args.peer_id}"
-        for line in asyncio.run(request(command, args.socket)):
+        for line in asyncio.run(request(command, socket_path)):
             print(line[3:] if line.startswith("OK ") else line)
-    except (RuntimeError, UnicodeError) as exc:
+    except (RuntimeError, UnicodeError, OSError, ConfigurationError) as exc:
         raise SystemExit(f"tcppeer-devices: {exc}") from exc
 
 

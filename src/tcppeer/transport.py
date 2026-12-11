@@ -52,13 +52,29 @@ def choose_family(local_ipv6: Iterable[str], remote_ipv6: Iterable[str]) -> sock
     return socket.AF_INET6 if local_has_ipv6 and remote_has_ipv6 else socket.AF_INET
 
 
-async def resolve_tcp_endpoints(host: str, port: int):
-    """Resolve a coordinator DNS name or literal IP for TCP connections."""
-    normalized = host.strip()
-    if normalized.startswith("[") and normalized.endswith("]"):
-        normalized = normalized[1:-1]
+async def resolve_tcp_endpoints(
+    host: str,
+    port: int,
+    *,
+    use_ips: bool = False,
+    ipv4: str | None = None,
+    ipv6: str | None = None,
+):
+    """Resolve a coordinator DNS name or use explicit IPv4/IPv6 addresses."""
+    if use_ips:
+        endpoints = []
+        if ipv4 and ipv4.strip():
+            endpoints.append((socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, ipv4.strip(), (ipv4.strip(), port)))
+        if ipv6 and ipv6.strip():
+            addr6 = ipv6.strip().strip("[]")
+            endpoints.append((socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP, addr6, (addr6, port, 0, 0)))
+        if not endpoints:
+            raise DirectConnectionError("no coordinator IPv4 or IPv6 address configured")
+        return endpoints
+
+    normalized = host.strip().strip("[]")
     if not normalized:
-        raise DirectConnectionError("coordinator DNS name or IP address is empty")
+        raise DirectConnectionError("coordinator DNS name is empty")
     loop = asyncio.get_running_loop()
     try:
         return await loop.getaddrinfo(

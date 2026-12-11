@@ -49,6 +49,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Devices
@@ -823,30 +824,53 @@ private fun NetworkSettingsPanel(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 style = MaterialTheme.typography.bodyMedium,
             )
-            SettingsField(configuration.coordinatorAddress, { onConfigurationChange(configuration.copy(coordinatorAddress = it)) }, "Coordinator DNS name or IP", active)
+            if (!configuration.useCoordinatorIps) {
+                SettingsField(
+                    configuration.coordinatorAddress,
+                    { onConfigurationChange(configuration.copy(coordinatorAddress = it)) },
+                    "Coordinator DNS name",
+                    active,
+                )
+            } else {
+                SettingsField(
+                    configuration.coordinatorIpv4,
+                    { onConfigurationChange(configuration.copy(coordinatorIpv4 = it)) },
+                    "Coordinator IPv4 (blank skips IPv4)",
+                    active,
+                )
+                SettingsField(
+                    configuration.coordinatorIpv6,
+                    { onConfigurationChange(configuration.copy(coordinatorIpv6 = it)) },
+                    "Coordinator IPv6 (blank skips IPv6)",
+                    active,
+                )
+            }
+            SettingsSwitchCard(
+                title = "Use IPv4/IPv6 Coordinator Addresses",
+                description = if (configuration.useCoordinatorIps) {
+                    "Connect directly using manual IPv4 and/or IPv6 addresses. Leave either blank to skip that family."
+                } else {
+                    "Resolve the Coordinator using its DNS hostname only."
+                },
+                checked = configuration.useCoordinatorIps,
+                onCheckedChange = { checked ->
+                    onConfigurationChange(configuration.copy(useCoordinatorIps = checked))
+                },
+                enabled = !active,
+            )
             SettingsField(configuration.coordinatorPort.toString(), { it.toIntOrNull()?.let { value -> onConfigurationChange(configuration.copy(coordinatorPort = value)) } }, "Coordinator TCP port", active, true)
             SettingsField(configuration.network, { onConfigurationChange(configuration.copy(network = it)) }, "PeerNet name", active)
-            Surface(color = MaterialTheme.colorScheme.surfaceContainerHighest, shape = RoundedCornerShape(20.dp)) {
-                Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Use Exit Node", fontWeight = FontWeight.Bold)
-                        Text(
-                            if (configuration.useExitNode) {
-                                "Internet traffic is routed through the selected peer."
-                            } else {
-                                "Only PeerNet access stays in TCPeer. Regular internet stays on the phone network."
-                            },
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                    }
-                    Switch(
-                        checked = configuration.useExitNode,
-                        onCheckedChange = { onConfigurationChange(configuration.copy(useExitNode = it)) },
-                        enabled = !active,
-                    )
-                }
-            }
+            SettingsSwitchCard(
+                title = "Use Exit Node",
+                description = if (configuration.useExitNode) {
+                    "Internet traffic is routed through the selected peer."
+                } else {
+                    "Only PeerNet access stays in TCPeer. Regular internet stays on the phone network."
+                },
+                checked = configuration.useExitNode,
+                onCheckedChange = { onConfigurationChange(configuration.copy(useExitNode = it)) },
+                enabled = !active,
+            )
             SettingsField(
                 value = configuration.targetPeerId,
                 onValueChange = { onConfigurationChange(configuration.copy(targetPeerId = it)) },
@@ -1031,6 +1055,37 @@ private fun ApplySystemBars(
         val controller = WindowCompat.getInsetsController(window, window.decorView)
         controller.isAppearanceLightStatusBars = appTheme == AppThemeMode.LIGHT
         controller.isAppearanceLightNavigationBars = appTheme == AppThemeMode.LIGHT
+    }
+}
+
+@Composable
+private fun SettingsSwitchCard(
+    title: String,
+    description: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    enabled: Boolean,
+) {
+    Surface(color = MaterialTheme.colorScheme.surfaceContainerHighest, shape = RoundedCornerShape(20.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(title, fontWeight = FontWeight.Bold)
+                Text(
+                    description,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            Switch(
+                checked = checked,
+                onCheckedChange = onCheckedChange,
+                enabled = enabled,
+            )
+        }
     }
 }
 

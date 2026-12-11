@@ -17,7 +17,13 @@ import uuid
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tcppeer.config import ClientConfig, CoordinatorConfig, ServerConfig
+from tcppeer.config import (
+    ClientConfig,
+    CoordinatorConfig,
+    ServerConfig,
+    is_private_ipv4_subnet,
+    is_valid_ipv6_fallback_prefix,
+)
 
 def ask(prompt: str, default: str | None = None, secret: bool = False) -> str:
     suffix = f" [{default}]" if default is not None else ""
@@ -40,17 +46,99 @@ def quote(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def coordinator_text() -> tuple[str, Path]:
+def ask_coordinator_settings() -> tuple[str, bool, str, str]:
+    """Prompt for DNS-only or manual IPv4/IPv6 coordinator addresses."""
+    use_ips = ask_yes_no("Use IPv4/IPv6 Coordinator Addresses instead of DNS", False)
+    if not use_ips:
+        while True:
+            dns_name = ask("Coordinator DNS name")
+            try:
+                ipaddress.ip_address(dns_name.strip("[]"))
+                print("DNS mode only accepts a hostname, not an IP literal.")
+                continue
+            except ValueError:
+                return dns_name, False, "", ""
+    while True:
+        coord_v4 = ask("Coordinator IPv4 address (empty disables IPv4)", "")
+        coord_v6 = ask("Coordinator IPv6 address (empty disables IPv6)", "")
+        if not coord_v4 and not coord_v6:
+            print("Enter at least one of Coordinator IPv4 or Coordinator IPv6.")
+            continue
+        return "", True, coord_v4, coord_v6
+
+
+def _next_available_tun() -> str:
+    used: set[str] = set()
+    config_dir = Path("/etc/tcppeer")
+    if config_dir.is_dir():
+        import tomllib
+        for cfg in config_dir.glob("*.toml"):
+            try:
+                with cfg.open("rb") as source:
+                    name = str(tomllib.load(source).get("interface", {}).get("name", "")).strip()
+                    if name:
+                        used.add(name)
+            except (OSError, ValueError):
+                pass
+    idx = 0
+    while f"tcppeer{idx}" in used:
+        idx += 1
+    return f"tcppeer{idx}"
+
+
+def _next_available_port(default_port: int = 7444) -> int:
+    used: set[int] = set()
+    config_dir = Path("/etc/tcppeer")
+    if config_dir.is_dir():
+        import tomllib
+        for cfg in config_dir.glob("*.toml"):
+            try:
+                with cfg.open("rb") as source:
+                    data = tomllib.load(source)
+                    for section in ("direct", "listen"):
+                        p = data.get(section, {}).get("port")
+                        if isinstance(p, int):
+                            used.add(p)
+            except (OSError, ValueError):
+                pass
+    port = default_port
+    while port in used:
+        port += 10
+    return port
+
+
+def _default_ipv4_hosts(subnet: ipaddress.IPv4Network) -> tuple[str, str, str]:
+    hosts = list(subnet.hosts())
+    if len(hosts) < 3:
+        raise ValueError("IPv4 subnet is too small")
+    server4 = str(hosts[0])
+    pool_start = str(hosts[9] if len(hosts) > 10 else hosts[1])
+    pool_end = str(hosts[249] if len(hosts) > 250 else hosts[-1])
+    return server4, pool_start, pool_end
+
+
+def coordinator_text(instance: str | None = None) -> tuple[str, Path]:
     ipv4 = ask("IPv4 listen address", "0.0.0.0")
     ipv6 = ask("IPv6 listen address", "::")
-    port = int(ask("TCP listen port", "7443"))
+    default_port = "7443" if not instance else str(_next_available_port(7443))
+    port = int(ask("TCP listen port", default_port))
     network = ask("Network name", "home")
     secret = ask("Network secret", secret=True)
     log_level = ask("Log level", "INFO").upper()
-    state_db = Path(ask("Persistent device database", "/var/lib/tcppeer/coordinator/state.db"))
+    default_db = (
+        f"/var/lib/tcppeer/coordinator-{instance}/state.db"
+        if instance else "/var/lib/tcppeer/coordinator/state.db"
+    )
+    state_db = Path(ask("Persistent device database", default_db))
+    default_sock = (
+        f"/run/tcppeer/coordinator-{instance}-admin.sock"
+        if instance else "/run/tcppeer/coordinator-admin.sock"
+    )
+    admin_socket = Path(ask("Admin UNIX socket path", default_sock))
     config = CoordinatorConfig(
         listen_ipv4=ipv4, listen_ipv6=ipv6, port=port,
-        networks={network: secret}, log_level=log_level, state_db=state_db,
+        networks={network: secret}, log_level=log_level,
+        state_db=state_db, admin_socket=admin_socket,
     )
     if not 1 <= config.port <= 65535:
         raise ValueError("TCP port must be between 1 and 65535")
@@ -65,6 +153,7 @@ port = {port}
 
 [paths]
 state_db = {quote(str(state_db))}
+admin_socket = {quote(str(admin_socket))}
 
 [runtime]
 log_level = {quote(log_level)}
@@ -73,9 +162,10 @@ keepalive_seconds = 15
 """, state_db
 
 
-def automatic_client_peer_id() -> str:
+def automatic_client_peer_id(instance: str | None = None) -> str:
     """Reuse an installed Client identity or generate an Android-style random ID."""
-    existing = Path("/etc/tcppeer/client.toml")
+    name = f"client-{instance}.toml" if instance else "client.toml"
+    existing = Path("/etc/tcppeer") / name
     try:
         import tomllib
         with existing.open("rb") as source:
@@ -87,35 +177,68 @@ def automatic_client_peer_id() -> str:
     return f"linux_client-{uuid.uuid4()}"
 
 
-def automatic_server_peer_id() -> str:
-    """Use the Linux device hostname as the Exit Node/Server identity."""
+def automatic_server_peer_id(instance: str | None = None) -> str:
+    """Use the Linux device hostname (plus instance suffix if named) as the Server identity."""
     hostname = os.uname().nodename.strip()
+    if instance:
+        hostname = f"{hostname}-{instance}"
     peer_id = "".join(char if 32 <= ord(char) <= 126 else "-" for char in hostname)[:64]
     return peer_id or f"linux_server-{uuid.uuid4()}"
 
 
-def client_text() -> tuple[str, Path]:
-    coordinator = ask("Coordinator DNS name or IP address")
+def client_text(instance: str | None = None) -> tuple[str, Path]:
+    coordinator, coord_use_ips, coord_v4, coord_v6 = ask_coordinator_settings()
     coordinator_port = int(ask("Coordinator TCP port", "7443"))
     network = ask("Network name", "home")
-    peer_id = automatic_client_peer_id()
+    peer_id = automatic_client_peer_id(instance)
     secret = ask("Network secret", secret=True)
     target_peer = ask("Peer/Exit Node Peer ID used for address assignment")
     use_exit_node = ask_yes_no("Route Internet and DNS through this Exit Node", False)
     direct_ipv4 = ask("Direct IPv4 address (empty auto-detects)", "")
     direct_ipv6 = ask("Direct IPv6 address (empty auto-detects)", "")
-    direct_port = 7444
-    tun_name = ask("TUN interface", "tcppeer0")
+    default_direct_port = "7444" if not instance else str(_next_available_port(7444))
+    direct_port = int(ask("Direct TCP port", default_direct_port))
+    default_tun = _next_available_tun() if instance else "tcppeer0"
+    tun_name = ask("TUN interface", default_tun)
     mtu = int(ask("MTU", "1400"))
-    state_db = Path(ask("SQLite state path", "/var/lib/tcppeer/client/state.db"))
+    default_db = (
+        f"/var/lib/tcppeer/client-{instance}/state.db"
+        if instance else "/var/lib/tcppeer/client/state.db"
+    )
+    state_db = Path(ask("SQLite state path", default_db))
+    default_sock = (
+        f"/run/tcppeer/{tun_name}-admin.sock"
+        if tun_name != "tcppeer0" else "/run/tcppeer/client-admin.sock"
+    )
+    admin_socket = Path(ask("Admin UNIX socket path", default_sock))
     log_level = ask("Log level", "INFO").upper()
-    ClientConfig(coordinator, coordinator_port, network, peer_id, secret, target_peer,
-                 use_exit_node, direct_ipv4 or None, direct_ipv6 or None, direct_port,
-                 tun_name, mtu, state_db, log_level)
+    ClientConfig(
+        coordinator_address=coordinator,
+        coordinator_port=coordinator_port,
+        network=network,
+        peer_id=peer_id,
+        secret=secret,
+        target_peer=target_peer,
+        coordinator_use_ips=coord_use_ips,
+        coordinator_ipv4=coord_v4 or None,
+        coordinator_ipv6=coord_v6 or None,
+        use_exit_node=use_exit_node,
+        direct_ipv4=direct_ipv4 or None,
+        direct_ipv6=direct_ipv6 or None,
+        direct_port=direct_port,
+        tun_name=tun_name,
+        mtu=mtu,
+        state_db=state_db,
+        admin_socket=admin_socket,
+        log_level=log_level,
+    )
     return f"""# TCPeer Linux client configuration. Only the Secret Key proof is protected.
 [coordinator]
 address = {quote(coordinator)}
 port = {coordinator_port}
+use_ips = {str(coord_use_ips).lower()}
+ipv4 = {quote(coord_v4)}
+ipv6 = {quote(coord_v6)}
 
 [identity]
 network = {quote(network)}
@@ -137,51 +260,83 @@ use_exit_node = {str(use_exit_node).lower()}
 
 [paths]
 state_db = {quote(str(state_db))}
+admin_socket = {quote(str(admin_socket))}
 
 [runtime]
 log_level = {quote(log_level)}
 """, state_db
 
 
-def server_text() -> tuple[str, Path]:
-    coordinator = ask("Coordinator DNS name or IP address")
+def server_text(instance: str | None = None) -> tuple[str, Path]:
+    coordinator, coord_use_ips, coord_v4, coord_v6 = ask_coordinator_settings()
     coordinator_port = int(ask("Coordinator TCP port", "7443"))
     network = ask("Network name", "home")
-    peer_id = automatic_server_peer_id()
+    peer_id = automatic_server_peer_id(instance)
     secret = ask("Network secret", secret=True)
     direct_ipv4 = ask("Direct IPv4 address (empty means none)", "")
     direct_ipv6 = ask("Direct IPv6 address (empty means none)", "")
-    direct_port = 7444
+    default_direct_port = "7444" if not instance else str(_next_available_port(7444))
+    direct_port = int(ask("Direct TCP port", default_direct_port))
     target_peer = ask("Preferred peer ID (empty waits for coordination)", "")
-    tun_name = ask("TUN interface", "tcppeer0")
+    default_tun = _next_available_tun() if instance else "tcppeer0"
+    tun_name = ask("TUN interface", default_tun)
     mtu = int(ask("MTU", "1400"))
-    subnet = ipaddress.ip_network(ask("IPv4 subnet", "10.50.0.0/24"))
-    server4 = ipaddress.ip_address(ask("Server IPv4", "10.50.0.1"))
-    pool_start = ipaddress.ip_address(ask("DHCP pool start", "10.50.0.10"))
-    pool_end = ipaddress.ip_address(ask("DHCP pool end", "10.50.0.250"))
+    while True:
+        subnet = ipaddress.ip_network(ask("Fallback IPv4 subnet (private RFC 1918 only)", "10.50.0.0/24"), strict=False)
+        if not is_private_ipv4_subnet(subnet):
+            print("Fallback IPv4 subnet must be within RFC 1918 private space (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16).")
+            continue
+        break
+    def_srv4, def_start4, def_end4 = _default_ipv4_hosts(subnet)
+    server4 = ipaddress.ip_address(ask("Server IPv4", def_srv4))
+    pool_start = ipaddress.ip_address(ask("DHCP pool start", def_start4))
+    pool_end = ipaddress.ip_address(ask("DHCP pool end", def_end4))
     lease = int(ask("DHCP lease time in seconds", "86400"))
-    prefix6 = ipaddress.ip_network(ask("IPv6 SLAAC prefix", "fdfe:cafe:cafe::/64"))
-    server6 = ipaddress.ip_address(ask("Server IPv6", "fdfe:cafe:cafe::1"))
+    while True:
+        prefix6 = ipaddress.ip_network(ask("Fallback IPv6 SLAAC /64 prefix (ULA or GUA)", "fdfe:cafe:cafe::/64"), strict=False)
+        if not is_valid_ipv6_fallback_prefix(prefix6):
+            print("Fallback IPv6 prefix must be a unicast /64 (ULA or GUA).")
+            continue
+        break
+    def_srv6 = str(ipaddress.IPv6Address(int(prefix6.network_address) + 1))
+    server6 = ipaddress.ip_address(ask("Server IPv6", def_srv6))
     ra_interval = int(ask("RA interval in seconds", "30"))
     router_lifetime = int(ask("Router lifetime in seconds", "1800"))
     preferred = int(ask("Prefix preferred lifetime in seconds", "3600"))
     valid = int(ask("Prefix valid lifetime in seconds", "86400"))
-    dns = [
-        item.strip()
-        for item in ask(
-            "DNS override, comma-separated (empty auto-detects upstream)",
-            "",
-        ).split(",")
-        if item.strip()
-    ]
-    exit_node_enabled = ask_yes_no("Enable exit-node forwarding", True)
-    nat44 = ask_yes_no("Enable nftables NAT44 masquerade", True)
-    nat66 = ask_yes_no("Enable nftables NAT66 masquerade", True)
-    software_flow_offload = ask_yes_no("Enable nftables software flow offloading", True)
+    exit_node_enabled = ask_yes_no("Share Internet through this Exit Node", True)
+    if exit_node_enabled:
+        dns = [
+            item.strip()
+            for item in ask(
+                "DNS override, comma-separated (empty auto-detects upstream)",
+                "",
+            ).split(",")
+            if item.strip()
+        ]
+        nat44 = ask_yes_no("Enable nftables NAT44 masquerade", True)
+        nat66 = ask_yes_no("Enable nftables NAT66 masquerade", True)
+        software_flow_offload = ask_yes_no("Enable nftables software flow offloading", True)
+    else:
+        dns = []
+        nat44 = False
+        nat66 = False
+        software_flow_offload = False
     log_level = ask("Log level", "INFO").upper()
-    state_db = Path(ask("SQLite state path", "/var/lib/tcppeer/server/state.db"))
+    default_db = (
+        f"/var/lib/tcppeer/server-{instance}/state.db"
+        if instance else "/var/lib/tcppeer/server/state.db"
+    )
+    state_db = Path(ask("SQLite state path", default_db))
+    default_sock = (
+        f"/run/tcppeer/{tun_name}-admin.sock"
+        if tun_name != "tcppeer0" else "/run/tcppeer/server-admin.sock"
+    )
+    admin_socket = Path(ask("Admin UNIX socket path", default_sock))
     ServerConfig(
         coordinator_address=coordinator, coordinator_port=coordinator_port,
+        coordinator_use_ips=coord_use_ips,
+        coordinator_ipv4=coord_v4 or None, coordinator_ipv6=coord_v6 or None,
         network=network, peer_id=peer_id, secret=secret,
         direct_ipv4=direct_ipv4 or None, direct_ipv6=direct_ipv6 or None,
         direct_port=direct_port, tun_name=tun_name, mtu=mtu,
@@ -190,7 +345,7 @@ def server_text() -> tuple[str, Path]:
         server_ipv6=server6, ra_interval_seconds=ra_interval,
         router_lifetime_seconds=router_lifetime,
         preferred_lifetime_seconds=preferred, valid_lifetime_seconds=valid,
-        dns=tuple(dns), state_db=state_db, log_level=log_level,
+        dns=tuple(dns), state_db=state_db, admin_socket=admin_socket, log_level=log_level,
         target_peer=target_peer or None,
         exit_node_enabled=exit_node_enabled, nat44=nat44, nat66=nat66,
         software_flow_offload=software_flow_offload,
@@ -200,6 +355,9 @@ def server_text() -> tuple[str, Path]:
 [coordinator]
 address = {quote(coordinator)}
 port = {coordinator_port}
+use_ips = {str(coord_use_ips).lower()}
+ipv4 = {quote(coord_v4)}
+ipv6 = {quote(coord_v6)}
 
 [identity]
 network = {quote(network)}
@@ -240,6 +398,7 @@ dns = [{dns_text}]
 
 [paths]
 state_db = {quote(str(state_db))}
+admin_socket = {quote(str(admin_socket))}
 
 [runtime]
 log_level = {quote(log_level)}
@@ -247,7 +406,7 @@ log_level = {quote(log_level)}
     return content, state_db
 
 
-def install(component: str, content: str, state_db: Path | None, user: str, group: str) -> None:
+def install(component: str, content: str, state_db: Path | None, user: str, group: str, instance: str | None = None) -> None:
     pwd.getpwnam(user)
     grp.getgrnam(group)
     command_name = f"tcppeer-{component}"
@@ -269,15 +428,17 @@ def install(component: str, content: str, state_db: Path | None, user: str, grou
     config_dir.mkdir(mode=0o750, parents=True, exist_ok=True)
     config_dir.chmod(0o750)
     shutil.chown(config_dir, group=group)
-    config_path = config_dir / f"{component}.toml"
+    config_name = f"{component}-{instance}.toml" if instance else f"{component}.toml"
+    config_path = config_dir / config_name
     config_path.write_text(content, encoding="ascii")
     config_path.chmod(0o640)
     if state_db is not None:
         state_db.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
         shutil.chown(state_db.parent, user=user, group=group)
-    unit_name = f"tcppeer-{component}.service"
-    unit_target = Path("/etc/systemd/system") / unit_name
-    unit_text = resources.files("tcppeer").joinpath("systemd", unit_name).read_text(encoding="ascii")
+    template_name = f"tcppeer-{component}@.service" if instance else f"tcppeer-{component}.service"
+    unit_name = f"tcppeer-{component}@{instance}.service" if instance else f"tcppeer-{component}.service"
+    unit_target = Path("/etc/systemd/system") / template_name
+    unit_text = resources.files("tcppeer").joinpath("systemd", template_name).read_text(encoding="ascii")
     unit_text = unit_text.replace("User=tcppeer", f"User={user}").replace("Group=tcppeer", f"Group={group}")
     unit_text = unit_text.replace(f"/usr/local/bin/{command_name}", executable)
     unit_target.write_text(unit_text, encoding="ascii")
@@ -316,18 +477,33 @@ def main() -> None:
     if selection not in {"1", "2", "3"}:
         raise SystemExit("Selection must be 1, 2, or 3.")
     component = {"1": "coordinator", "2": "server", "3": "client"}[selection]
+    config_dir = Path("/etc/tcppeer")
+    default_exists = (config_dir / f"{component}.toml").is_file()
+    if default_exists:
+        n = 2
+        while (config_dir / f"{component}-{n}.toml").is_file():
+            n += 1
+        suggested_instance = str(n)
+        raw_instance = ask(
+            f"Instance name ({component}.toml already exists; use 'default' to overwrite)",
+            suggested_instance,
+        )
+        instance = None if raw_instance == "default" else ("".join(c for c in raw_instance if c.isalnum() or c in "-_") or suggested_instance)
+    else:
+        raw_instance = ask("Instance name (empty for default)", "")
+        instance = "".join(c for c in raw_instance if c.isalnum() or c in "-_") or None
     user = ask("Linux user", "tcppeer")
     group = ask("Linux group", "tcppeer")
     try:
         if component == "coordinator":
-            content, state_db = coordinator_text()
-            install(component, content, state_db, user, group)
+            content, state_db = coordinator_text(instance)
+            install(component, content, state_db, user, group, instance)
         elif component == "server":
-            content, state_db = server_text()
-            install(component, content, state_db, user, group)
+            content, state_db = server_text(instance)
+            install(component, content, state_db, user, group, instance)
         else:
-            content, state_db = client_text()
-            install(component, content, state_db, user, group)
+            content, state_db = client_text(instance)
+            install(component, content, state_db, user, group, instance)
     except (ValueError, OSError, subprocess.CalledProcessError, KeyError) as exc:
         raise SystemExit(f"Configuration failed: {exc}") from exc
 

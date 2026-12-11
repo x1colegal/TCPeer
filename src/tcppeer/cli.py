@@ -59,9 +59,13 @@ def _print_table(rows: list[sqlite3.Row], columns: list[str]) -> None:
 LinuxConfig = ServerConfig | ClientConfig
 
 
-def _default_config_path() -> Path:
-    server = Path("/etc/tcppeer/server.toml")
-    client = Path("/etc/tcppeer/client.toml")
+def _default_config_path(instance: str | None = None) -> Path:
+    if instance:
+        server = Path(f"/etc/tcppeer/server-{instance}.toml")
+        client = Path(f"/etc/tcppeer/client-{instance}.toml")
+    else:
+        server = Path("/etc/tcppeer/server.toml")
+        client = Path("/etc/tcppeer/client.toml")
     if server.is_file():
         return server
     if client.is_file():
@@ -77,7 +81,7 @@ def _load_config(path: str | Path) -> LinuxConfig:
             tables = tomllib.load(source)
     except OSError:
         raise
-    if "routing" in tables or config_path.name == "client.toml":
+    if "routing" in tables or config_path.name.startswith("client"):
         return ClientConfig.from_file(config_path)
     return ServerConfig.from_file(config_path)
 
@@ -129,7 +133,8 @@ def _run_ping(config: LinuxConfig, peer_id: str) -> None:
     rtts: list[float] = []
 
     try:
-        client.connect("/run/tcppeer/server-admin.sock")
+        default_sock = "client-admin.sock" if isinstance(config, ClientConfig) else "server-admin.sock"
+        client.connect(str(config.effective_admin_socket(default_sock)))
         client.sendall(f"PING {peer_id}\n".encode("ascii"))
 
         print(f"TPP ping {peer_id} - TPCP direct-stream probes")
@@ -202,12 +207,13 @@ def _run_ping(config: LinuxConfig, peer_id: str) -> None:
                 )
 
 
-def _rename_device(name: str) -> None:
+def _rename_device(config: LinuxConfig, name: str) -> None:
     if not (1 <= len(name) <= 64) or any(not 32 <= ord(char) <= 126 for char in name):
         raise SystemExit("Device name must contain 1-64 printable ASCII characters")
     client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        client.connect("/run/tcppeer/server-admin.sock")
+        default_sock = "client-admin.sock" if isinstance(config, ClientConfig) else "server-admin.sock"
+        client.connect(str(config.effective_admin_socket(default_sock)))
         client.sendall(f"RENAME {name}\n".encode("ascii"))
         response = client.makefile("r", encoding="ascii").readline().strip()
     finally:
@@ -252,6 +258,7 @@ def build_parser() -> argparse.ArgumentParser:
         epilog="(--peer-id: Optional. Use Peer ID instead of Device Name.)",
     )
     parser.add_argument("--config", help="configuration file (auto-detects server.toml or client.toml by default)")
+    parser.add_argument("--instance", help="named instance suffix (e.g. 'work' for server-work.toml / client-work.toml)")
     parser.add_argument(
         "--peer-id", action="store_true", dest="use_peer_id",
         help="Optional. Use Peer ID instead of Device Name.",
@@ -268,7 +275,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> None:
     args = build_parser().parse_args()
     try:
-        config_path = Path(args.config) if args.config else _default_config_path()
+        config_path = Path(args.config) if args.config else _default_config_path(args.instance)
         config = _load_config(config_path)
         if args.command == "ping":
             if not args.target:
@@ -284,7 +291,7 @@ def main() -> None:
                 raise SystemExit(
                     'Usage: tcppeer rename "Device name" or tcppeer rename --automatic'
                 )
-            _rename_device(_automatic_device_name() if args.automatic else args.target)
+            _rename_device(config, _automatic_device_name() if args.automatic else args.target)
         else:
             run_command(config, args.command, args.use_peer_id)
     except (OSError, ConfigurationError, sqlite3.Error) as exc:
