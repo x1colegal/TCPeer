@@ -41,13 +41,17 @@ TCPeer currently provides:
 - NAT66
 - nftables integration
 - Optional nftables software flow offload
-- Linux exit-node operation
+- Linux exit-node operation (with optional no-internet mode advertising `router_lifetime = 0`)
+- Customizable IPv4 RFC 1918 fallback subnets and IPv6 ULA/GUA `/64` fallback prefixes
+- Multiple simultaneous Coordinator, Server / Exit Node, and Client instances on Linux (`@.service` systemd units, `--instance`, isolated per-TUN nftables tables)
+- DNS-only Coordinator resolution by default, or optional manual IPv4/IPv6 Coordinator addresses
 - Persistent SQLite server state and coordinator device inventory
 - Device/peer synchronization
+- Proactive TCP RST injection for active flows when a peer goes offline
 - Automatic Android reconnection
 - TPP / TCPPeerPing over TPCP
-- Coordinator-local administration
-- Interactive Linux configuration
+- Coordinator-local administration (`tcppeer-devices`)
+- Interactive Linux configuration (`configure.py`)
 - systemd services
 
 ---
@@ -787,11 +791,11 @@ nat66 = true
 software_flow_offload = true
 ```
 
-When enabled, TCPeer can configure:
+When `enabled = true`, TCPeer configures:
 
 - IPv4 forwarding
 - IPv6 forwarding
-- forwarding from `tcppeer0`
+- forwarding from the server TUN interface (e.g. `tcppeer0`)
 - NAT44
 - NAT66
 - upstream-interface detection
@@ -800,19 +804,30 @@ When enabled, TCPeer can configure:
 
 If clients use directly routed IPv6 space, NAT66 can be disabled.
 
+When `enabled = false` (**no-internet mode**), the server disables internet forwarding and NAT, and advertises `router_lifetime = 0` in IPv6 Router Advertisements so Linux and Android clients only route PeerNet overlay prefixes through the tunnel.
+
+### Custom fallback prefixes
+
+When DHCPv6-PD is unavailable (or disabled), the server's `[ipv4]` and `[ipv6]` sections allow customizing:
+
+- **Fallback IPv4 subnet**: any private RFC 1918 range (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`)
+- **Fallback IPv6 `/64` prefix**: any unicast `/64` prefix, including both ULA (`fc00::/7`) and GUA prefixes
+
 ---
 
 # NAT44 and NAT66
 
 TCPeer uses nftables for forwarding and NAT.
 
-TCPeer-managed tables may include:
+For the default `tcppeer0` interface, TCPeer-managed tables include:
 
 ```text
 tcppeer_forward
 tcppeer_nat44
 tcppeer_nat66
 ```
+
+Additional instances on the same host use isolated per-TUN tables (`tcppeer_<tun>_forward`, `tcppeer_<tun>_nat44`, `tcppeer_<tun>_nat66`) so multiple servers do not overwrite each other's rules.
 
 NAT rules apply to traffic arriving through the TCPeer TUN according to the configured exit-node behavior.
 
@@ -972,6 +987,7 @@ Use the installed `tcppeer-devices` command instead of writing to SQLite:
 
 ```bash
 sudo tcppeer-devices list
+sudo tcppeer-devices --instance 2 list
 sudo tcppeer-devices remove PHONE_PEER_ID
 sudo tcppeer-devices remove PHONE_PEER_ID --network home --yes
 ```
@@ -1070,7 +1086,10 @@ Typical configuration files include:
 /etc/tcppeer/client.toml
 ```
 
-The configurator can also install/configure the corresponding systemd services.
+The configurator also supports:
+
+- **DNS-only vs manual Coordinator addressing**: resolves the Coordinator hostname via DNS by default, or lets you specify manual IPv4 and/or IPv6 Coordinator addresses (leaving either blank skips that address family).
+- **Multiple instances on the same host**: if a default config already exists, `configure.py` prompts for an instance name/number (e.g. `2`), writes `<component>-<instance>.toml`, auto-increments the direct/listen port by `+10` without prompting, picks the next free `tcppeerN` TUN interface and `/run/tcppeer/<tun>-admin.sock`, and installs the matching systemd template unit (`tcppeer-coordinator@.service`, `tcppeer-server@.service`, or `tcppeer-client@.service`, e.g. `sudo systemctl restart tcppeer-client@2`).
 
 ---
 
@@ -1228,14 +1247,16 @@ Or copy the APK to the Android device and install it there.
 Typical Android configuration contains:
 
 ```text
-Coordinator Address
+Coordinator DNS Name (or Use IPv4/IPv6 Coordinator Addresses switch + IPv4/IPv6 fields)
 Coordinator Port
-Network
-Secret Key
-Target Peer ID
-Direct Port
-MTU
+PeerNet Name
+Use Exit Node switch
+Target / Preferred Peer ID
+Protected Secret Key
+Tunnel MTU
 ```
+
+By default, Android resolves the Coordinator strictly via DNS. Enabling the **Use IPv4/IPv6 Coordinator Addresses** switch reveals separate IPv4 and IPv6 Coordinator fields; leaving either blank skips that address family.
 
 The network name and Secret Key must match the coordinator configuration.
 
@@ -1415,10 +1436,12 @@ devices have the same visible name.
 
 In `tcppeer peers`, the `TRANSPORT` and `ENDPOINT` columns reflect active, authenticated direct peer-to-peer connections (such as `TCP6 Direct` or `TCP4 Direct`). For peers that are offline or have not established an active direct tunnel yet, both fields are displayed as `-`.
 
-An explicit Client configuration is also accepted:
+An explicit Client configuration or named instance (`--instance`) is also accepted:
 
 ```bash
 tcppeer --config /etc/tcppeer/client.toml status
+tcppeer --instance 2 status
+tcppeer --instance 2 peers
 ```
 
 ---
@@ -1454,14 +1477,14 @@ Common server configuration areas include:
 
 | Section | Purpose |
 |---|---|
-| `coordinator` | Coordinator endpoint |
+| `coordinator` | Coordinator DNS/IP (`address`, `port`, `use_ips`, `ipv4`, `ipv6`) |
 | `identity` | Network, Peer ID and Secret Key |
 | `direct` | Direct TCP settings and target peer |
 | `interface` | TUN interface and MTU |
 | `exit_node` | Forwarding, NAT and flow offload |
 | `ipv4` | IPv4 addressing and DHCP |
 | `ipv6` | IPv6 addressing, SLAAC/RA and DNS |
-| `paths` | Persistent state |
+| `paths` | Persistent state and admin UNIX socket |
 | `runtime` | Runtime/logging behavior |
 
 Typical direct port pool (`direct_port` through `direct_port + 7`):
@@ -1476,12 +1499,12 @@ For `Simultaneous-Open` across stateful NAT/CGNATs (including `RST`-sending CGNA
 
 | Section | Purpose |
 |---|---|
-| `coordinator` | Coordinator DNS/IP and TCP port |
+| `coordinator` | Coordinator DNS/IP (`address`, `port`, `use_ips`, `ipv4`, `ipv6`) |
 | `identity` | PeerNet, Peer-ID, and Secret Key |
 | `direct` | TCP candidates, port, and address-assignment peer |
 | `interface` | TUN name and MTU |
 | `routing` | `use_exit_node` Internet/DNS policy |
-| `paths` | Local SQLite runtime state |
+| `paths` | Local SQLite runtime state and admin UNIX socket |
 | `runtime` | Logging |
 
 ---
@@ -1575,31 +1598,7 @@ Inspect the Android process:
 logcat --pid=$(pidof com.tcppeer.android)
 ```
 
-Both peers must run compatible TCPeer versions.
-
-In particular, a client using an obsolete framed data-plane implementation is not compatible with a server expecting the current raw-IP data plane.
-
----
-
-# Old TCPD errors
-
-Errors such as:
-
-```text
-invalid TCPD magic
-```
-
-or:
-
-```text
-Unsupported TCPD transport protocol
-```
-
-indicate code from the previous TCPD-based implementation.
-
-The current raw-IP data plane does not require legacy DATA-frame parsing for direct tunneled packets.
-
-Make sure both the Python server package and Android APK were rebuilt/reinstalled from the current source.
+Both peers must run compatible TCPeer versions (raw-IP data plane + TPCP/2). Make sure both the Python package and Android APK are built/installed from the current source.
 
 ---
 
@@ -1864,8 +1863,16 @@ TCPeer/
 │       ├── ra.py
 │       ├── server.py
 │       ├── state.py
+│       ├── systemd/
+│       │   ├── tcppeer-client@.service
+│       │   ├── tcppeer-coordinator@.service
+│       │   └── tcppeer-server@.service
 │       ├── transport.py
 │       └── tun.py
+│
+├── tests/
+│   ├── test_multi_and_config.py
+│   └── test_pd.py
 │
 ├── build.gradle.kts
 ├── settings.gradle.kts
