@@ -19,6 +19,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 RuntimeDirectory=tcppeer
 RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
 ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/var/lib/tcppeer

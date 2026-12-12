@@ -15,6 +15,7 @@ StandardOutput=journal
 StandardError=journal
 RuntimeDirectory=tcppeer
 RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
 StateDirectory=tcppeer/coordinator
 StateDirectoryMode=0750
 NoNewPrivileges=true
