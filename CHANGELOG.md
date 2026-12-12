@@ -2,6 +2,12 @@
 
 All notable changes to TCPeer are documented in this file.
 
+## [1.0-beta.125] - 2026-12-12
+
+### Fixed
+- Send an immediate `TPCP/2 PING` on newly established direct data-plane streams with an 8s startup `PONG` timeout on both Android (`TcpPeerVpnService.kt`) and Linux (`server.py`) so CGNAT-killed/stale connections are detected immediately instead of waiting 55s.
+- Rotate the active local direct port across the 8-port pool whenever a direct connection resets or dies within 15s of establishing (`TcpPeerVpnService.kt` and `server.py`), instead of resetting back to `direct_port` (`7444`).
+
 ## [1.0-beta.124] - 2026-12-10
 
 ### Added

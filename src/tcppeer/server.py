@@ -253,6 +253,10 @@ class Server:
         self._coord_clock_samples: deque[tuple[int, int]] = deque(maxlen=8)
         self._coord_clock_offset_ms: int | None = None
         self._ipv4_connect_ms: int | None = None
+        self._preferred_port_offsets: dict[socket.AddressFamily, int] = {
+            socket.AF_INET: 0,
+            socket.AF_INET6: 0,
+        }
         self._active_direct_ports: dict[socket.AddressFamily, int] = {
             socket.AF_INET: config.direct_port,
             socket.AF_INET6: config.direct_port,
@@ -380,8 +384,22 @@ class Server:
     def _direct_port_for(self, family: socket.AddressFamily) -> int:
         return self._active_direct_ports.get(family, self.config.direct_port)
 
-    def _port_pool_list(self) -> list[int]:
-        return [self.config.direct_port + i for i in range(8)]
+    def _rotate_direct_port(self, family: socket.AddressFamily, reason: str) -> int:
+        next_offset = (self._preferred_port_offsets.get(family, 0) + 1) % 8
+        self._preferred_port_offsets[family] = next_offset
+        next_port = self.config.direct_port + next_offset
+        self._active_direct_ports[family] = next_port
+        LOG.warning(
+            "Rotating %s direct port to %d (%s)",
+            "TCP6" if family == socket.AF_INET6 else "TCP4",
+            next_port,
+            reason,
+        )
+        return next_port
+
+    def _port_pool_list(self, family: socket.AddressFamily | None = None) -> list[int]:
+        offset = self._preferred_port_offsets.get(family, 0) if family is not None else 0
+        return [self.config.direct_port + ((offset + i) % 8) for i in range(8)]
 
     @staticmethod
     def _format_port_pool(pool: list[tuple[int, int]]) -> str:
@@ -1536,8 +1554,9 @@ class Server:
         await self._notify_punch_success(peer_id)
         session_id = str(uuid.uuid4())
         started_at = int(time.time())
-        last_data_plane_rx = time.monotonic()
-        last_data_plane_pong = time.monotonic()
+        established_at = time.monotonic()
+        last_data_plane_rx = established_at
+        last_data_plane_pong = established_at
 
         def mark_data_plane_rx() -> None:
             nonlocal last_data_plane_rx
@@ -1555,6 +1574,40 @@ class Server:
                 future.set_result(timestamp_ns)
 
         async def data_plane_liveness() -> None:
+            # Verify the newly established path immediately so CGNAT-killed or
+            # stale-RST connections fail within 8s instead of 55s.
+            try:
+                writer.write(encode_data_plane_control("PING"))
+                await writer.drain()
+            except (ConnectionError, OSError) as exc:
+                LOG.warning(
+                    "data-plane initial liveness probe failed peer_id=%s reason=%s; closing direct stream",
+                    peer_id,
+                    exc,
+                )
+                _close_with_reset(writer)
+                return
+            await asyncio.sleep(3)
+            if last_data_plane_pong <= established_at:
+                try:
+                    writer.write(encode_data_plane_control("PING"))
+                    await writer.drain()
+                except (ConnectionError, OSError) as exc:
+                    LOG.warning(
+                        "data-plane startup retry probe failed peer_id=%s reason=%s; closing direct stream",
+                        peer_id,
+                        exc,
+                    )
+                    _close_with_reset(writer)
+                    return
+                await asyncio.sleep(5)
+                if last_data_plane_pong <= established_at:
+                    LOG.warning(
+                        "data-plane startup PONG timeout (8s) peer_id=%s; closing stale/CGNAT-reset socket",
+                        peer_id,
+                    )
+                    _close_with_reset(writer)
+                    return
             while True:
                 await asyncio.sleep(1)
                 if time.monotonic() - last_data_plane_pong >= 45:
@@ -1662,6 +1715,8 @@ class Server:
                 self.store.update_peer(peer_id, transport="-", endpoint=None)
                 released_owner = True
             if released_owner:
+                if time.monotonic() - established_at < 15.0 and not getattr(self, "_stopping", False):
+                    self._rotate_direct_port(family, "early-close")
                 await self._after_direct_data(peer_id)
             with self.store.connection:
                 self.store.connection.execute(

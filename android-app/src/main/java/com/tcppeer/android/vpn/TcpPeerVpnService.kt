@@ -124,6 +124,7 @@ class TcpPeerVpnService : VpnService() {
     @Volatile private var coordClockOffsetMs: Long? = null
     @Volatile private var ipv4ConnectMs: Long? = null
     private val activeDirectPorts = ConcurrentHashMap<DirectFamily, Int>()
+    private val preferredPortOffsets = ConcurrentHashMap<DirectFamily, Int>()
     private val ipv4PortPool = java.util.Collections.synchronizedList(mutableListOf<Pair<Int, Int>>())
     private val ipv6PortPool = java.util.Collections.synchronizedList(mutableListOf<Pair<Int, Int>>())
     private val connectionGeneration = AtomicLong(0)
@@ -564,8 +565,8 @@ class TcpPeerVpnService : VpnService() {
         }
         val observed = TcpPeerProtocol.readControl(controlInput)
         if (observed.command != "ENDPOINT-INFO") throw ProtocolException("Coordinator did not report the TCP mapping")
-        activeDirectPorts[DirectFamily.IPV4] = config.directPort
-        activeDirectPorts[DirectFamily.IPV6] = config.directPort
+        activeDirectPorts[DirectFamily.IPV4] = preferredDirectPort(DirectFamily.IPV4, config.directPort)
+        activeDirectPorts[DirectFamily.IPV6] = preferredDirectPort(DirectFamily.IPV6, config.directPort)
         val coordinatorFamily = if (coordinator.inetAddress is Inet6Address) {
             DirectFamily.IPV6
         } else {
@@ -601,7 +602,7 @@ class TcpPeerVpnService : VpnService() {
                 }
             }
             if (localIpv4.isNotEmpty()) {
-                portPool.forEachIndexed { idx, port ->
+                orderedPortPool(DirectFamily.IPV4, config.directPort).forEachIndexed { idx, port ->
                     queryPublicEndpoint(
                         config,
                         DirectFamily.IPV4,
@@ -1359,46 +1360,16 @@ class TcpPeerVpnService : VpnService() {
             // quiet mesh connection to be closed and punched again forever.
             socket.soTimeout = 0
             if (!adoptMeshSocket(peerId, socket, output, peerOutputs, initiated = true)) return
+            val establishedAtMs = android.os.SystemClock.elapsedRealtime()
             val lastRx = AtomicLong(System.nanoTime())
             val lastPong = AtomicLong(System.nanoTime())
-            val liveness = serviceScope.launch(Dispatchers.IO) {
-                while (true) {
-                    delay(1_000)
-                    if (System.nanoTime() - lastPong.get() >= 45_000_000_000L) {
-                        val beforeProbe = lastPong.get()
-                        Log.w(TAG, "Mesh data-plane PONG missing peer_id=$peerId; sending final liveness probe")
-                        val probe = serviceScope.launch(Dispatchers.IO) {
-                            try {
-                                synchronized(output) { TcpPeerProtocol.writeDataPlaneControl(output, "PING") }
-                            } catch (error: Exception) {
-                                if (error is CancellationException) throw error
-                                Log.w(TAG, "Mesh final liveness probe failed peer_id=$peerId", error)
-                                closeQuietly(socket)
-                            }
-                        }
-                        delay(10_000)
-                        if (lastPong.get() <= beforeProbe) {
-                            Log.w(TAG, "Mesh data-plane PONG timeout peer_id=$peerId after final probe")
-                            closeQuietly(socket)
-                            probe.cancel()
-                            return@launch
-                        }
-                        probe.cancel()
-                    }
-                }
-            }
-            val keepalive = serviceScope.launch(Dispatchers.IO) {
-                try {
-                    while (true) {
-                        delay(15_000)
-                        synchronized(output) { TcpPeerProtocol.writeDataPlaneControl(output, "PING") }
-                    }
-                } catch (error: Exception) {
-                    if (error is CancellationException) throw error
-                    Log.w(TAG, "Mesh keepalive writer failed peer_id=$peerId; closing stale socket", error)
-                    closeQuietly(socket)
-                }
-            }
+            val (liveness, keepalive) = launchDataPlaneLivenessAndKeepalive(
+                scope = serviceScope,
+                label = "Mesh peer_id=$peerId",
+                socket = socket,
+                output = output,
+                lastPong = lastPong,
+            )
             try {
                 while (true) {
                     val packet = TcpPeerProtocol.readData(
@@ -1425,6 +1396,9 @@ class TcpPeerVpnService : VpnService() {
                 }
                 if (removed) {
                     updateConnectedUsing(peerId, "-", "-")
+                    if (android.os.SystemClock.elapsedRealtime() - establishedAtMs < 15_000L && !disconnectRequested.get()) {
+                        rotateDirectPort(family, config.directPort, "mesh-outbound-early-close")
+                    }
                 }
             }
         } catch (error: Exception) {
@@ -1525,46 +1499,16 @@ class TcpPeerVpnService : VpnService() {
             // the bounded handshake, matching the primary direct connection.
             socket.soTimeout = 0
             if (!adoptMeshSocket(peerId, socket, output, peerOutputs, initiated = false)) return
+            val establishedAtMs = android.os.SystemClock.elapsedRealtime()
             val lastRx = AtomicLong(System.nanoTime())
             val lastPong = AtomicLong(System.nanoTime())
-            val liveness = serviceScope.launch(Dispatchers.IO) {
-                while (true) {
-                    delay(1_000)
-                    if (System.nanoTime() - lastPong.get() >= 45_000_000_000L) {
-                        val beforeProbe = lastPong.get()
-                        Log.w(TAG, "Accepted mesh data-plane PONG missing peer_id=$peerId; sending final liveness probe")
-                        val probe = serviceScope.launch(Dispatchers.IO) {
-                            try {
-                                synchronized(output) { TcpPeerProtocol.writeDataPlaneControl(output, "PING") }
-                            } catch (error: Exception) {
-                                if (error is CancellationException) throw error
-                                Log.w(TAG, "Accepted mesh final liveness probe failed peer_id=$peerId", error)
-                                closeQuietly(socket)
-                            }
-                        }
-                        delay(10_000)
-                        if (lastPong.get() <= beforeProbe) {
-                            Log.w(TAG, "Accepted mesh data-plane PONG timeout peer_id=$peerId after final probe")
-                            closeQuietly(socket)
-                            probe.cancel()
-                            return@launch
-                        }
-                        probe.cancel()
-                    }
-                }
-            }
-            val keepalive = serviceScope.launch(Dispatchers.IO) {
-                try {
-                    while (true) {
-                        delay(15_000)
-                        synchronized(output) { TcpPeerProtocol.writeDataPlaneControl(output, "PING") }
-                    }
-                } catch (error: Exception) {
-                    if (error is CancellationException) throw error
-                    Log.w(TAG, "Accepted mesh keepalive writer failed peer_id=$peerId; closing stale socket", error)
-                    closeQuietly(socket)
-                }
-            }
+            val (liveness, keepalive) = launchDataPlaneLivenessAndKeepalive(
+                scope = serviceScope,
+                label = "Accepted mesh peer_id=$peerId",
+                socket = socket,
+                output = output,
+                lastPong = lastPong,
+            )
             try {
                 while (true) {
                     val packet = TcpPeerProtocol.readData(
@@ -1578,6 +1522,10 @@ class TcpPeerVpnService : VpnService() {
             } finally {
                 liveness.cancel()
                 keepalive.cancel()
+                val meshFamily = if (socket.localAddress is Inet6Address) DirectFamily.IPV6 else DirectFamily.IPV4
+                if (android.os.SystemClock.elapsedRealtime() - establishedAtMs < 15_000L && !disconnectRequested.get()) {
+                    rotateDirectPort(meshFamily, config.directPort, "mesh-inbound-early-close")
+                }
             }
         } catch (error: Exception) {
             Log.w(
@@ -2649,46 +2597,15 @@ class TcpPeerVpnService : VpnService() {
                 }
             }
         }
+        val establishedAtMs = android.os.SystemClock.elapsedRealtime()
         val lastDataPlanePong = AtomicLong(System.nanoTime())
-        val dataPlaneLiveness = launch(Dispatchers.IO) {
-            while (true) {
-                delay(1_000)
-                if (System.nanoTime() - lastDataPlanePong.get() >= 45_000_000_000L) {
-                    val beforeProbe = lastDataPlanePong.get()
-                    Log.w(TAG, "Primary data-plane PONG missing; sending final liveness probe")
-                    try {
-                        synchronized(directOutput) {
-                            TcpPeerProtocol.writeDataPlaneControl(directOutput, "PING")
-                        }
-                    } catch (error: Exception) {
-                        Log.w(TAG, "Primary final liveness probe failed; closing direct stream", error)
-                        closeQuietly(directSocket)
-                        return@launch
-                    }
-                    delay(10_000)
-                    if (lastDataPlanePong.get() <= beforeProbe) {
-                        Log.w(TAG, "Primary data-plane PONG timeout after final probe; closing direct stream")
-                        closeQuietly(directSocket)
-                        return@launch
-                    }
-                }
-            }
-        }
-        val dataPlaneKeepalive = launch(Dispatchers.IO) {
-            try {
-                while (true) {
-                    delay(15_000)
-                    synchronized(directOutput) {
-                        TcpPeerProtocol.writeDataPlaneControl(directOutput, "PING")
-                    }
-                }
-            } catch (error: Exception) {
-                if (error is CancellationException) throw error
-                Log.w(TAG, "Primary data-plane keepalive writer failed; closing direct socket", error)
-                closeQuietly(directSocket)
-                throw error
-            }
-        }
+        val (dataPlaneLiveness, dataPlaneKeepalive) = launchDataPlaneLivenessAndKeepalive(
+            scope = this,
+            label = "Primary",
+            socket = directSocket,
+            output = directOutput,
+            lastPong = lastDataPlanePong,
+        )
         val peerToTun = launch(Dispatchers.IO) {
             val packet = ByteArray(65_535)
             var byteBatch = 0L
@@ -2751,7 +2668,105 @@ class TcpPeerVpnService : VpnService() {
             // Closing the socket first also wakes both blocked read and write.
             closeQuietly(directSocket)
             closeQuietly(tunInput)
+            if (android.os.SystemClock.elapsedRealtime() - establishedAtMs < 15_000L && !disconnectRequested.get()) {
+                val primaryFamily = if (directSocket.localAddress is Inet6Address) DirectFamily.IPV6 else DirectFamily.IPV4
+                rotateDirectPort(primaryFamily, activeDirectPorts[primaryFamily] ?: 7444, "primary-early-close")
+            }
         }
+    }
+
+    private fun preferredDirectPort(family: DirectFamily, basePort: Int): Int =
+        basePort + (preferredPortOffsets[family] ?: 0)
+
+    private fun orderedPortPool(family: DirectFamily, basePort: Int): List<Int> {
+        val offset = preferredPortOffsets[family] ?: 0
+        return (0 until 8).map { i -> basePort + ((offset + i) % 8) }
+    }
+
+    private fun rotateDirectPort(family: DirectFamily, currentOrBasePort: Int, reason: String): Int {
+        val basePort = currentOrBasePort - (preferredPortOffsets[family] ?: 0)
+        val nextOffset = ((preferredPortOffsets[family] ?: 0) + 1) % 8
+        preferredPortOffsets[family] = nextOffset
+        val nextPort = basePort + nextOffset
+        activeDirectPorts[family] = nextPort
+        Log.w(TAG, "Rotating ${familyLabel(family)} direct port to $nextPort ($reason)")
+        return nextPort
+    }
+
+    private fun launchDataPlaneLivenessAndKeepalive(
+        scope: CoroutineScope,
+        label: String,
+        socket: Socket,
+        output: java.io.OutputStream,
+        lastPong: AtomicLong,
+    ): Pair<Job, Job> {
+        val connectedAtNs = lastPong.get()
+        val liveness = scope.launch(Dispatchers.IO) {
+            // Verify the newly established path immediately so CGNAT-killed or
+            // stale-RST connections fail within 8s instead of 55s.
+            try {
+                synchronized(output) { TcpPeerProtocol.writeDataPlaneControl(output, "PING") }
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                Log.w(TAG, "$label initial liveness probe failed; closing socket", error)
+                closeQuietly(socket)
+                return@launch
+            }
+            delay(3_000)
+            if (lastPong.get() <= connectedAtNs) {
+                try {
+                    synchronized(output) { TcpPeerProtocol.writeDataPlaneControl(output, "PING") }
+                } catch (error: Exception) {
+                    if (error is CancellationException) throw error
+                    Log.w(TAG, "$label startup retry probe failed; closing socket", error)
+                    closeQuietly(socket)
+                    return@launch
+                }
+                delay(5_000)
+                if (lastPong.get() <= connectedAtNs) {
+                    Log.w(TAG, "$label startup PONG timeout (8s); closing stale/CGNAT-reset socket")
+                    closeQuietly(socket)
+                    return@launch
+                }
+            }
+            while (true) {
+                delay(1_000)
+                if (System.nanoTime() - lastPong.get() >= 45_000_000_000L) {
+                    val beforeProbe = lastPong.get()
+                    Log.w(TAG, "$label data-plane PONG missing; sending final liveness probe")
+                    val probe = scope.launch(Dispatchers.IO) {
+                        try {
+                            synchronized(output) { TcpPeerProtocol.writeDataPlaneControl(output, "PING") }
+                        } catch (error: Exception) {
+                            if (error is CancellationException) throw error
+                            Log.w(TAG, "$label final liveness probe failed; closing socket", error)
+                            closeQuietly(socket)
+                        }
+                    }
+                    delay(10_000)
+                    if (lastPong.get() <= beforeProbe) {
+                        Log.w(TAG, "$label data-plane PONG timeout after final probe; closing socket")
+                        closeQuietly(socket)
+                        probe.cancel()
+                        return@launch
+                    }
+                    probe.cancel()
+                }
+            }
+        }
+        val keepalive = scope.launch(Dispatchers.IO) {
+            try {
+                while (true) {
+                    delay(15_000)
+                    synchronized(output) { TcpPeerProtocol.writeDataPlaneControl(output, "PING") }
+                }
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                Log.w(TAG, "$label keepalive writer failed; closing stale socket", error)
+                closeQuietly(socket)
+            }
+        }
+        return liveness to keepalive
     }
 
     private fun packetDestination(packet: ByteArray, length: Int): String? {
