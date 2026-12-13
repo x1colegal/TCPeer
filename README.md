@@ -31,25 +31,24 @@ TCPeer currently provides:
 - In-band TPCP data-plane keepalive
 - Linux TUN interface
 - Native Android `VpnService` client
-- IPv4 DHCP support
-- IPv6 SLAAC and Router Advertisements
-- DHCPv6 Prefix Delegation support
-- Automatic upstream DNS discovery
-- RDNSS advertisement
+- Stateless TPCP/2 address negotiation (`ADDR-REQ`, `GET-ADDR` 30s refresh, and proactive `ADDR-INFO` updates)
+- Multi-Exit-Node mesh & secondary TPCP/2 address negotiation (preserving own/primary IPs, with `/32` and `/128` fallback mesh routes)
+- DHCPv6 Prefix Delegation support (preserving 64-bit peer host IDs across prefix changes, including offline `addresses.tpsf` refresh)
+- Automatic upstream DNS discovery (delivered via TPCP/2 `ADDR-INFO`)
 - IPv4 and IPv6 forwarding
 - NAT44
 - NAT66
 - nftables integration
 - Optional nftables software flow offload
-- Linux exit-node operation (with optional no-internet mode advertising `router_lifetime = 0`)
+- Linux exit-node operation (with optional no-internet mode sending `Default-Route: no`)
 - Customizable IPv4 RFC 1918 fallback subnets and IPv6 ULA/GUA `/64` fallback prefixes
 - Multiple simultaneous Coordinator, Server / Exit Node, and Client instances on Linux (`@.service` systemd units, `--instance`, isolated per-TUN nftables tables)
 - DNS-only Coordinator resolution by default, or optional manual IPv4/IPv6 Coordinator addresses
-- Persistent SQLite server state and coordinator device inventory
+- Persistent CP1252 `.tpsf` (TCPeer Storage File) server and coordinator state (`state.tpsf` + `addresses.tpsf`)
 - Device/peer synchronization
 - Proactive TCP RST injection for active flows when a peer goes offline
 - Automatic Android reconnection
-- TPP / TCPPeerPing over TPCP
+- TPP / TCPPeerPing and `IS-TCP-ALIVE?` / `TCP-IS-ALIVE!` startup liveness over TPCP/2
 - Coordinator-local administration (`tcppeer-devices`)
 - Interactive Linux configuration (`configure.py`)
 - systemd services
@@ -283,7 +282,7 @@ For example, an IPv6/TCP packet remains:
 
 The complete byte sequence is transferred as the inner IPv6 packet.
 
-The same principle applies to UDP, ICMP, ICMPv6, SCTP, DCCP, DHCP, DNS, and other protocols carried inside IPv4 or IPv6. TPP is different: it is a top-level TPCP direct-stream function rather than an inner IP protocol.
+The same principle applies to UDP, ICMP, ICMPv6, SCTP, DCCP, DNS, and other protocols carried inside IPv4 or IPv6. TPP and TPCP/2 address/liveness controls are top-level ASCII frames on the direct stream rather than inner IP packets.
 
 ---
 
@@ -620,7 +619,7 @@ Linux can also join a PeerNet as a non-routing client. It reuses the same TCP
 endpoint discovery, TCP4/TCP6 simultaneous-open, deterministic direct-socket
 arbitration, raw-IP stream, mesh, and TPP implementation as the Exit Node.
 
-The selected `target_peer` must provide TCPeer DHCPv4 and SLAAC so the client
+The selected `target_peer` must provide TPCP/2 address negotiation (`ADDR-REQ` / `ADDR-INFO`) so the client
 can receive its overlay addresses. With `routing.use_exit_node = false`, only
 the learned PeerNet IPv4 and IPv6 prefixes use `tcppeer0`; normal Internet and
 DNS stay on the Linux host's upstream network. With it enabled, IPv4/IPv6
@@ -699,62 +698,15 @@ The direct TCP socket itself is protected from the VPN so that TCPeer does not t
 
 ---
 
-# IPv4 addressing
+# IPv4 and IPv6 addressing (TPCP/2)
 
-TCPeer can provide IPv4 addressing to clients.
+TCPeer assigns both IPv4 and IPv6 overlay addresses over the direct TCP stream using stateless **TPCP/2** control messages instead of inner DHCPv4 or ICMPv6 RS/RA:
 
-DHCPv4 traffic is transported **inside** the VPN as normal inner IPv4/UDP packets.
+1. On initial connect, the client sends `TPCP/2 ADDR-REQ` with its `Peer-ID`.
+2. The Exit Node assigns a random IPv4 host from the configured pool (`[ipv4] pool_start..pool_end`) and a random full-octet 64-bit IPv6 Interface ID combined with the active `/64` prefix, replying with `TPCP/2 ADDR-INFO` (`IPv4`, `IPv4-Gateway`, `IPv6`, `IPv6-Gateway`, `IPv6-Prefix`, `DNS-IPv4`, `DNS-IPv6`, `Default-Route`).
+3. Every 30 seconds, the client sends `TPCP/2 GET-ADDR` to refresh its configuration; if the Exit Node's DHCPv6-PD prefix changes, it immediately pushes an updated `TPCP/2 ADDR-INFO` to connected peers (keeping each peer's 64-bit host ID) and refreshes offline entries in `addresses.tpsf`.
 
-There is no special outer UDP DHCP tunnel.
-
-Conceptually:
-
-```text
-IPv4
-  |
- UDP
-  |
-DHCP
-```
-
-is simply another inner IPv4 packet inside the TCPeer data plane.
-
-IPv4 leases can be persisted in SQLite.
-
----
-
-# IPv6 addressing
-
-TCPeer supports IPv6 configuration using:
-
-- Router Solicitation
-- Router Advertisement
-- SLAAC
-- RDNSS
-
-ICMPv6 packets remain ordinary inner IPv6 packets.
-
-For example:
-
-```text
-IPv6
-  |
-ICMPv6
-  |
-Router Solicitation
-```
-
-and:
-
-```text
-IPv6
-  |
-ICMPv6
-  |
-Router Advertisement
-```
-
-travel through the same raw-IP path as any other IPv6 packet.
+When multiple Exit Nodes exist on a PeerNet, a secondary Exit Node requests an additional overlay address via `ADDR-REQ` / `GET-ADDR` from the primary Exit Node without removing its own server IPs, and Linux/Android clients can likewise negotiate secondary `ADDR-INFO` addresses with other online Exit Nodes while keeping their primary `target_peer` configuration intact.
 
 ---
 
@@ -804,7 +756,7 @@ When `enabled = true`, TCPeer configures:
 
 If clients use directly routed IPv6 space, NAT66 can be disabled.
 
-When `enabled = false` (**no-internet mode**), the server disables internet forwarding and NAT, and advertises `router_lifetime = 0` in IPv6 Router Advertisements so Linux and Android clients only route PeerNet overlay prefixes through the tunnel.
+When `enabled = false` (**no-internet mode**), the server disables internet forwarding and NAT, and sends `Default-Route: no` in `TPCP/2 ADDR-INFO` so Linux and Android clients only route PeerNet overlay prefixes through the tunnel.
 
 ### Custom fallback prefixes
 
@@ -856,7 +808,7 @@ If software flow offload cannot be used, normal forwarding remains available.
 
 TCPeer can discover DNS servers from the Linux server's active upstream network.
 
-IPv6 Router Advertisements can advertise DNS servers through RDNSS.
+TPCP/2 `ADDR-INFO` delivers discovered IPv4 and IPv6 DNS servers (`DNS-IPv4` / `DNS-IPv6`) to clients.
 
 An empty configured DNS list can be used when automatic discovery is desired.
 
@@ -938,23 +890,22 @@ The Android interface can expose information such as:
 
 # Persistent state
 
-The Linux server stores runtime information in SQLite.
+The Linux server stores runtime information in CP1252-encoded `.tpsf` (TCPeer Storage File) files (automatically migrating legacy `.db` SQLite files on startup).
 
-The default state database is:
+The default state files are:
 
 ```text
-/var/lib/tcppeer/server/state.db
+/var/lib/tcppeer/server/state.tpsf
+/var/lib/tcppeer/server/addresses.tpsf
 ```
 
 Persistent information can include:
 
 - Peers and device display names
-- Historical sessions
 - Byte counters
-- DHCP leases
-- Overlay address assignments
+- Overlay address assignments (`addresses.tpsf`, storing IPv4 and full IPv6 with prefix)
 
-Direct connection transport and endpoint states are ephemeral: on daemon startup or restart, direct connection state is reset to `-` / `NULL` until a direct P2P session is actively established and authenticated.
+Direct connection transport, endpoint states, and active `sessions` are ephemeral: on disconnect or daemon restart, `sessions` are cleared and direct connection state is reset to `-` until a direct P2P session is actively established and authenticated.
 
 Live TCP connections naturally do not survive a process restart.
 
@@ -963,7 +914,7 @@ After restart, TCPeer reconnects to the coordinator and performs discovery/direc
 The coordinator separately persists its known-device directory in:
 
 ```text
-/var/lib/tcppeer/coordinator/state.db
+/var/lib/tcppeer/coordinator/state.tpsf
 ```
 
 Peer ID, display name, role, platform, last public IPv4/IPv6 candidates, overlay
@@ -983,7 +934,7 @@ Typical path:
 /run/tcppeer/coordinator-admin.sock
 ```
 
-Use the installed `tcppeer-devices` command instead of writing to SQLite:
+Use the installed `tcppeer-devices` command instead of editing `.tpsf` files directly:
 
 ```bash
 sudo tcppeer-devices list
@@ -1482,9 +1433,9 @@ Common server configuration areas include:
 | `direct` | Direct TCP settings and target peer |
 | `interface` | TUN interface and MTU |
 | `exit_node` | Forwarding, NAT and flow offload |
-| `ipv4` | IPv4 addressing and DHCP |
-| `ipv6` | IPv6 addressing, SLAAC/RA and DNS |
-| `paths` | Persistent state and admin UNIX socket |
+| `ipv4` | IPv4 addressing and pool |
+| `ipv6` | IPv6 addressing, PD and DNS |
+| `paths` | Persistent `.tpsf` state and admin UNIX socket |
 | `runtime` | Runtime/logging behavior |
 
 Typical direct port pool (`direct_port` through `direct_port + 7`):
@@ -1504,7 +1455,7 @@ For `Simultaneous-Open` across stateful NAT/CGNATs (including `RST`-sending CGNA
 | `direct` | TCP candidates, port, and address-assignment peer |
 | `interface` | TUN name and MTU |
 | `routing` | `use_exit_node` Internet/DNS policy |
-| `paths` | Local SQLite runtime state and admin UNIX socket |
+| `paths` | Local `.tpsf` runtime state and admin UNIX socket |
 | `runtime` | Logging |
 
 ---
