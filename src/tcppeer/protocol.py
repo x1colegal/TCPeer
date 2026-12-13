@@ -17,7 +17,7 @@ COMMANDS = frozenset(
     {
         "AUTH", "AUTH-CHALLENGE", "AUTH-PROOF", "AUTH-OK", "AUTH-ERROR", "REGISTER", "PEER-INFO",
         "ENDPOINT-INFO", "ENDPOINT-QUERY", "PUNCH-READY", "PUNCH-GO", "PUNCH-SUCCESS", "PING", "PONG",
-        "KEEPALIVE", "TPP-PING", "TPP-PONG", "ERROR", "DISCONNECT",
+        "KEEPALIVE", "TPP-PING", "TPP-PONG", "IS-TCP-ALIVE?", "TCP-IS-ALIVE!", "ADDR-REQ", "ADDR-INFO", "ERROR", "DISCONNECT",
     }
 )
 
@@ -390,7 +390,7 @@ def encode_data(packet: bytes) -> bytes:
 
 def encode_data_plane_control(command: str) -> bytes:
     """Encode a top-level TPCP liveness command for the direct stream."""
-    if command not in {"PING", "KEEPALIVE", "PONG"}:
+    if command not in {"PING", "KEEPALIVE", "PONG", "IS-TCP-ALIVE?", "TCP-IS-ALIVE!"}:
         raise ProtocolError("invalid data-plane TPCP command")
     return f"TPCP/2 {command}\r\n\r\n".encode("ascii")
 
@@ -697,7 +697,10 @@ def decode_data(frame: bytes) -> bytes:
     return frame
 
 
-async def read_data(reader, writer=None, activity=None, tpp=None, pong=None) -> bytes:
+async def read_data(
+    reader, writer=None, activity=None, tpp=None, pong=None, addr_control=None,
+    *, return_on_addr: bool = False,
+) -> bytes:
     """Read raw IP packets and top-level TPCP liveness from one TCP stream."""
     while True:
         try:
@@ -747,7 +750,7 @@ async def read_data(reader, writer=None, activity=None, tpp=None, pong=None) -> 
                 message = first + await reader.readuntil(b"\r\n\r\n")
             except Exception as exc:
                 raise ProtocolError("connection closed inside data-plane TPCP") from exc
-            if len(message) > 512:
+            if len(message) > 1024:
                 raise ProtocolError("data-plane TPCP message is too large")
             if message in {encode_data_plane_control("PING"), encode_data_plane_control("KEEPALIVE")}:
                 if writer is not None:
@@ -756,7 +759,14 @@ async def read_data(reader, writer=None, activity=None, tpp=None, pong=None) -> 
                 if activity is not None:
                     activity()
                 continue
-            if message == encode_data_plane_control("PONG"):
+            if message == encode_data_plane_control("IS-TCP-ALIVE?"):
+                if writer is not None:
+                    writer.write(encode_data_plane_control("TCP-IS-ALIVE!"))
+                    await writer.drain()
+                if activity is not None:
+                    activity()
+                continue
+            if message in {encode_data_plane_control("PONG"), encode_data_plane_control("TCP-IS-ALIVE!")}:
                 if pong is not None:
                     pong()
                 if activity is not None:
@@ -774,6 +784,16 @@ async def read_data(reader, writer=None, activity=None, tpp=None, pong=None) -> 
                         await result
                 if activity is not None:
                     activity()
+                continue
+            if control.command in {"ADDR-REQ", "ADDR-INFO"}:
+                if addr_control is not None:
+                    result = addr_control(control)
+                    if hasattr(result, "__await__"):
+                        await result
+                if activity is not None:
+                    activity()
+                if return_on_addr:
+                    return b""
                 continue
             raise ProtocolError(f"invalid data-plane TPCP message: {message[:100]!r}")
 

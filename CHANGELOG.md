@@ -2,6 +2,15 @@
 
 All notable changes to TCPeer are documented in this file.
 
+## [1.0-beta.126] - 2026-12-13
+
+### Changed
+- Replace inner DHCPv4 and ICMPv6 RS/RA address negotiation with stateless `TPCP/2 ADDR-REQ` / `ADDR-INFO` over the direct TCP stream (`protocol.py`, `server.py`, `client.py`, `TcpPeerProtocol.kt`, `AddressNegotiation.kt`, `TcpPeerVpnService.kt`).
+- Generate random in-memory IPv4 (from `pool_start..pool_end`) and full-octet random IPv6 Interface IDs per active peer without SQLite DHCP leases, preserving each peer's 64-bit host ID across prefix changes, refreshing via `TPCP/2 ADDR-REQ` every 30s, and pushing proactive `ADDR-INFO` updates on PD/fallback transitions.
+- Swap the Android `VpnService` TUN interface in place when `ADDR-INFO` changes without tearing down the direct TCP or Coordinator connections (`TcpPeerVpnService.kt`).
+- Verify newly established direct connections 4 times with `TPCP/2 IS-TCP-ALIVE?` / `TCP-IS-ALIVE!` (2s per probe, dropping immediately if any probe including the first fails) on both Android and Linux.
+- Randomly and independently select each peer's port from its 8-port pool in Coordinator `_select_pool_ports` (e.g. `7444 <-> 7445`, `7451 <-> 7444`) instead of always pairing identical indices.
+
 ## [1.0-beta.125] - 2026-12-12
 
 ### Fixed

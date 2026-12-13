@@ -16,7 +16,7 @@ from pathlib import Path
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tcppeer.address_negotiation import SlaacLease, dhcp_discover, dhcp_request, parse_dhcp, parse_ra, router_solicitation, transaction_id
+from tcppeer.address_negotiation import PeerAddressAssignment, encode_addr_req, parse_addr_info
 from tcppeer.config import ClientConfig, ConfigurationError
 from tcppeer.dns import discover_upstream_dns
 from tcppeer.exit_node import HostIpv6Isolation
@@ -93,6 +93,7 @@ class Client(Server):
         self._ipv4_port_pool: list[tuple[int, int]] = []
         self._ipv6_port_pool: list[tuple[int, int]] = []
         self._registration_complete = asyncio.Event()
+        self._current_assignment: PeerAddressAssignment | None = None
         self._pending_tpp_pings = {}
         self._active_server_ipv6 = ipaddress.IPv6Address("::")
         self._overlay_ipv4: ipaddress.IPv4Address | None = None
@@ -179,6 +180,7 @@ class Client(Server):
                 asyncio.create_task(self._tun_receive_loop(), name="tun-receive"),
                 asyncio.create_task(self._statistics_loop(), name="statistics"),
                 asyncio.create_task(self._address_change_loop(), name="address-change"),
+                asyncio.create_task(self._address_refresh_loop(), name="address-refresh"),
                 asyncio.create_task(self._endpoint_mapping_loop(), name="endpoint-mapping"),
             })
             done, pending = await asyncio.wait(self._tasks, return_when=asyncio.FIRST_EXCEPTION)
@@ -209,58 +211,85 @@ class Client(Server):
     async def _before_direct_data(self, reader, writer, peer_id: str) -> None:
         if peer_id != self.config.target_peer or self._configured.is_set():
             return
-        xid = transaction_id()
-        await self._write_data(writer, dhcp_discover(self.config.peer_id, xid))
-        await self._write_data(writer, router_solicitation())
-        offer = ack = slaac = None
-        for _ in range(8):
-            packet = await asyncio.wait_for(read_data(reader, writer), timeout=8)
-            if offer is None:
-                offer = parse_dhcp(packet, xid, 2)
-                if offer is not None:
-                    await self._write_data(writer, dhcp_request(self.config.peer_id, offer))
-            if ack is None:
-                ack = parse_dhcp(packet, xid, 5)
-            if slaac is None:
-                interface_id = int.from_bytes(hashlib.sha256(self.config.peer_id.encode("ascii")).digest()[:8], "big")
-                slaac = parse_ra(packet, interface_id)
-            if ack is not None and slaac is not None:
+        writer.write(encode_addr_req(self.config.peer_id))
+        await writer.drain()
+        assignment: PeerAddressAssignment | None = None
+
+        def on_addr(control: ControlMessage) -> None:
+            nonlocal assignment
+            if control.command == "ADDR-INFO":
+                assignment = parse_addr_info(control)
+
+        for _ in range(16):
+            await asyncio.wait_for(read_data(reader, writer, addr_control=on_addr, return_on_addr=True), timeout=8)
+            if assignment is not None:
                 break
-        if ack is None or slaac is None:
-            raise ProtocolError("address negotiation did not provide both DHCPv4 and SLAAC")
+        if assignment is None:
+            raise ProtocolError("address negotiation did not receive ADDR-INFO")
+        await self._apply_address_assignment(assignment)
+
+    async def _handle_addr_info(self, control: ControlMessage) -> None:
+        assignment = parse_addr_info(control)
+        if assignment != self._current_assignment:
+            await self._apply_address_assignment(assignment)
+
+    async def _address_refresh_loop(self) -> None:
+        while True:
+            await asyncio.sleep(30)
+            if not self._configured.is_set():
+                continue
+            writer = self.direct_writers.get(self.config.target_peer)
+            if writer is None or writer.is_closing():
+                continue
+            try:
+                writer.write(encode_addr_req(self.config.peer_id))
+                await writer.drain()
+            except (ConnectionError, OSError):
+                LOG.debug("Failed to send 30s ADDR-REQ to %s", self.config.target_peer, exc_info=True)
+
+    async def _apply_address_assignment(self, assignment: PeerAddressAssignment) -> None:
         old_ipv4 = self._overlay_ipv4
         old_ipv6 = self._overlay_ipv6
         old_ipv4_prefix = self._overlay_ipv4_prefix
         old_ipv6_prefix = self._overlay_ipv6_prefix
-        if old_ipv4 is not None and old_ipv4 != ack.address:
+        if old_ipv4 is not None and (old_ipv4 != assignment.ipv4 or old_ipv4_prefix != assignment.ipv4_prefix):
             self._remove_overlay_route(old_ipv4, old_ipv4_prefix)
             self.tun.remove_address(str(old_ipv4), old_ipv4_prefix)
-        if old_ipv6 is not None and old_ipv6 != slaac.address:
+        if old_ipv6 is not None and (old_ipv6 != assignment.ipv6 or old_ipv6_prefix != assignment.ipv6_prefix):
             self._remove_overlay_route(old_ipv6, old_ipv6_prefix)
             self.tun.remove_address(str(old_ipv6), old_ipv6_prefix)
-        self._overlay_ipv4, self._overlay_ipv6 = ack.address, slaac.address
-        self._overlay_ipv4_prefix, self._overlay_ipv6_prefix = ack.prefix_length, slaac.prefix.prefixlen
-        self._active_server_ipv6 = slaac.address
-        self.tun.configure(str(ack.address), ack.prefix_length, str(slaac.address), slaac.prefix.prefixlen)
-        use_exit_node = self.config.use_exit_node and slaac.router_lifetime > 0
-        if self.config.use_exit_node and slaac.router_lifetime == 0:
-            LOG.info("Exit Node disabled internet forwarding (router_lifetime=0); keeping PeerNet routes only")
-        self._configure_routes(ack.server, slaac.prefix, tuple(ack.dns) + tuple(slaac.dns), use_exit_node=use_exit_node)
-        self.host_isolation.apply(slaac.prefix, slaac.address)
+        self._overlay_ipv4, self._overlay_ipv6 = assignment.ipv4, assignment.ipv6
+        self._overlay_ipv4_prefix, self._overlay_ipv6_prefix = assignment.ipv4_prefix, assignment.ipv6_prefix
+        self._active_server_ipv6 = assignment.ipv6
+        self._current_assignment = assignment
+        self.tun.configure(str(assignment.ipv4), assignment.ipv4_prefix, str(assignment.ipv6), assignment.ipv6_prefix)
+        use_exit_node = self.config.use_exit_node and assignment.default_route
+        if self.config.use_exit_node and not assignment.default_route:
+            LOG.info("Exit Node disabled internet forwarding (Default-Route=no); keeping PeerNet routes only")
+        self._configure_routes(assignment.ipv4_gateway, assignment.ipv6_network, assignment.dns, use_exit_node=use_exit_node)
+        self.host_isolation.apply(assignment.ipv6_network, assignment.ipv6)
         self._configured.set()
-        if self._coordinator_writer is not None:
+        if self._coordinator_writer is not None and not self._coordinator_writer.is_closing():
             self._coordinator_writer.write(ControlMessage("PEER-INFO", {
-                "Action": "Overlay-Update", "Overlay-IPv4": str(ack.address), "Overlay-IPv6": str(slaac.address),
+                "Action": "Overlay-Update", "Overlay-IPv4": str(assignment.ipv4), "Overlay-IPv6": str(assignment.ipv6),
             }).encode())
             await self._coordinator_writer.drain()
-        LOG.info("PeerNet addresses configured IPv4=%s/%s IPv6=%s/%s use_exit_node=%s", ack.address, ack.prefix_length, slaac.address, slaac.prefix.prefixlen, use_exit_node)
+        LOG.info(
+            "PeerNet addresses configured IPv4=%s/%s IPv6=%s/%s use_exit_node=%s",
+            assignment.ipv4,
+            assignment.ipv4_prefix,
+            assignment.ipv6,
+            assignment.ipv6_prefix,
+            use_exit_node,
+        )
 
     async def _after_direct_data(self, peer_id: str) -> None:
         if peer_id != self.config.target_peer:
             return
         self._configured.clear()
+        self._current_assignment = None
         LOG.info(
-            "Primary peer %s disconnected; the next direct connection will renegotiate DHCPv4 and SLAAC",
+            "Primary peer %s disconnected; the next direct connection will renegotiate TPCP addresses",
             peer_id,
         )
         writer = getattr(self, "_coordinator_writer", None)
@@ -345,59 +374,7 @@ class Client(Server):
         subprocess.run(command, check=True, capture_output=True, text=True)
 
     async def _handle_peer_packet(self, packet: bytes, writer, peer_id: str) -> None:
-        if peer_id == self.config.target_peer and self._configured.is_set():
-            interface_id = int.from_bytes(
-                hashlib.sha256(self.config.peer_id.encode("ascii")).digest()[:8],
-                "big",
-            )
-            slaac = parse_ra(packet, interface_id)
-            if slaac is not None and slaac.address != self._overlay_ipv6:
-                await self._apply_slaac_update(slaac)
-                return
         self._queue_tun_packet(peer_id, packet)
-
-    async def _apply_slaac_update(self, slaac: SlaacLease) -> None:
-        """Replace a stale client SLAAC address announced by the Exit Node."""
-        old_ipv6 = self._overlay_ipv6
-        old_prefix = self._overlay_ipv6_prefix
-        if old_ipv6 is not None:
-            self._remove_overlay_route(old_ipv6, old_prefix)
-            self.tun.remove_address(str(old_ipv6), old_prefix)
-
-        self._overlay_ipv6 = slaac.address
-        self._overlay_ipv6_prefix = slaac.prefix.prefixlen
-        self._active_server_ipv6 = slaac.address
-        overlay_ipv4 = self._overlay_ipv4
-        if overlay_ipv4 is None:
-            raise ProtocolError("cannot update SLAAC before DHCPv4 configuration")
-        self.tun.configure(
-            str(overlay_ipv4),
-            self._overlay_ipv4_prefix,
-            str(slaac.address),
-            slaac.prefix.prefixlen,
-        )
-        subprocess.run(
-            ("ip", "-6", "route", "replace", str(slaac.prefix), "dev", self.tun.name),
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-
-        coordinator = self._coordinator_writer
-        if coordinator is not None and not coordinator.is_closing():
-            coordinator.write(ControlMessage("PEER-INFO", {
-                "Action": "Overlay-Update",
-                "Overlay-IPv4": str(overlay_ipv4),
-                "Overlay-IPv6": str(slaac.address),
-            }).encode())
-            await coordinator.drain()
-        LOG.info(
-            "PeerNet IPv6 prefix changed IPv6=%s/%s previous=%s/%s",
-            slaac.address,
-            slaac.prefix.prefixlen,
-            old_ipv6 or "none",
-            old_prefix,
-        )
 
 
 def main() -> None:

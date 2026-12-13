@@ -21,21 +21,22 @@ import uuid
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from tcppeer.address_negotiation import (
+    PeerAddressAssignment,
+    encode_addr_info,
+    parse_addr_info,
+)
 from tcppeer.config import ConfigurationError, ServerConfig
 from tcppeer.auth import authentication_proof, proof_matches
-from tcppeer.dhcp import DhcpServer
 from tcppeer.dns import discover_upstream_dns
 from tcppeer.exit_node import ExitNodeFirewall
 from tcppeer.packet import (
-    build_dhcp_packet,
     build_tcp_reset,
     build_tcp_reset_for_flow,
-    extract_dhcp_payload,
     is_tcp_syn,
     parse_tcp_flow,
 )
 from tcppeer.protocol import ControlMessage, ProtocolError, encode_data, encode_data_plane_control, encode_tpp_control, read_control, read_data
-from tcppeer.ra import ALL_NODES, build_router_advertisement, ipv6_source, is_router_solicitation
 from tcppeer.pd import PrefixDelegationClient, discover_ipv6_upstream, router_address, slaac_subnet
 from tcppeer.state import StateStore
 from tcppeer.transport import (
@@ -238,10 +239,8 @@ class Server:
             if automatic_name and all(32 <= ord(char) <= 126 for char in automatic_name):
                 self.store.set_metadata("device_name", automatic_name)
         self.dns = config.dns or discover_upstream_dns({config.tun_name})
-        self.dhcp = DhcpServer(
-            self.store, config.ipv4_subnet, config.server_ipv4,
-            config.pool_start, config.pool_end, config.lease_seconds, self.dns,
-        )
+        self._assigned_peer_ipv4: dict[str, ipaddress.IPv4Address] = {}
+        self._assigned_peer_iid6: dict[str, int] = {}
         self.tun = TunDevice(config.tun_name, config.mtu)
         self.direct_writers: dict[str, object] = {}
         self._overlay_peer_index: dict[bytes, str] = {}
@@ -342,7 +341,6 @@ class Server:
                 control_task,
                 asyncio.create_task(self._tun_loop(), name="tun"),
                 asyncio.create_task(self._tun_receive_loop(), name="tun-receive"),
-                asyncio.create_task(self._ra_loop(), name="router-advertisement"),
                 asyncio.create_task(self._statistics_loop(), name="statistics"),
                 asyncio.create_task(self._pd_loop(), name="prefix-delegation"),
                 asyncio.create_task(self._address_change_loop(), name="address-change"),
@@ -833,16 +831,35 @@ class Server:
                     ):
                         writer.write(ControlMessage("PUNCH-READY", {"Peer-ID": peer_id}).encode())
                         await writer.drain()
+            elif message.command == "PEER-INFO" and message.get("Action") == "Removed":
+                peer_id = message.get("Peer-ID") or ""
+                if peer_id and peer_id != self.config.peer_id:
+                    self._remove_deleted_peer(peer_id)
             elif message.command == "PEER-INFO" and message.get("Action") == "List-End":
+                removed_any = False
                 for row in self.store.list_table("peers"):
                     peer_id = row["peer_id"]
                     if peer_id != self.config.peer_id and peer_id not in device_list_peers:
-                        self.store.delete_client(peer_id)
+                        self._remove_deleted_peer(peer_id, reload_index=False)
+                        removed_any = True
+                if removed_any:
+                    self._load_overlay_peer_index()
                 device_list_in_progress = False
             elif message.command == "ERROR":
                 LOG.warning("Coordinator error: %s", message.get("Reason", "unspecified error"))
             elif message.command in {"DISCONNECT", "AUTH-ERROR"}:
                 raise ConnectionError(message.get("Reason", "coordinator disconnected"))
+
+    def _remove_deleted_peer(self, peer_id: str, *, reload_index: bool = True) -> None:
+        self.store.delete_client(peer_id)
+        self._assigned_peer_ipv4.pop(peer_id, None)
+        self._assigned_peer_iid6.pop(peer_id, None)
+        writer = self.direct_writers.get(peer_id)
+        if writer is not None:
+            _close_with_reset(writer)
+        if reload_index:
+            self._load_overlay_peer_index()
+        LOG.info("Removed deleted peer %s from Exit Node state", peer_id)
 
     def _record_coord_pong(self, message: ControlMessage) -> None:
         t1_raw = message.get("T1")
@@ -1575,37 +1592,48 @@ class Server:
             if future is not None and not future.done():
                 future.set_result(timestamp_ns)
 
-        async def data_plane_liveness() -> None:
-            # Verify the newly established path immediately so CGNAT-killed or
-            # stale-RST connections fail within 8s instead of 55s.
-            try:
-                writer.write(encode_data_plane_control("PING"))
-                await writer.drain()
-            except (ConnectionError, OSError) as exc:
-                LOG.warning(
-                    "data-plane initial liveness probe failed peer_id=%s reason=%s; closing direct stream",
-                    peer_id,
-                    exc,
-                )
-                _close_with_reset(writer)
+        async def handle_addr_control(control: ControlMessage) -> None:
+            if control.command == "ADDR-INFO":
+                handler = getattr(self, "_handle_addr_info", None)
+                if handler is not None:
+                    await handler(control)
                 return
-            await asyncio.sleep(3)
-            if last_data_plane_pong <= established_at:
+            if control.command != "ADDR-REQ":
+                return
+            assignment = self._assignment_for_peer(peer_id)
+            response = encode_addr_info(assignment)
+            writer.write(response)
+            await writer.drain()
+            self._add_bytes(peer_id, "tx_bytes", len(response))
+            self.store.update_peer(
+                peer_id,
+                overlay_ipv4=str(assignment.ipv4),
+                overlay_ipv6=str(assignment.ipv6),
+            )
+            self._load_overlay_peer_index()
+
+        async def data_plane_liveness() -> None:
+            # Verify the newly established path 4 times with IS-TCP-ALIVE?
+            # so any immediate or delayed CGNAT RST/stale mapping drops fast.
+            for attempt in range(1, 5):
+                probe_sent_at = time.monotonic()
                 try:
-                    writer.write(encode_data_plane_control("PING"))
+                    writer.write(encode_data_plane_control("IS-TCP-ALIVE?"))
                     await writer.drain()
                 except (ConnectionError, OSError) as exc:
                     LOG.warning(
-                        "data-plane startup retry probe failed peer_id=%s reason=%s; closing direct stream",
+                        "data-plane IS-TCP-ALIVE? send failed on probe %d/4 peer_id=%s reason=%s; closing direct stream",
+                        attempt,
                         peer_id,
                         exc,
                     )
                     _close_with_reset(writer)
                     return
-                await asyncio.sleep(5)
-                if last_data_plane_pong <= established_at:
+                await asyncio.sleep(2)
+                if last_data_plane_pong < probe_sent_at:
                     LOG.warning(
-                        "data-plane startup PONG timeout (8s) peer_id=%s; closing stale/CGNAT-reset socket",
+                        "data-plane IS-TCP-ALIVE? timeout on probe %d/4 peer_id=%s; closing stale/CGNAT-reset socket",
+                        attempt,
                         peer_id,
                     )
                     _close_with_reset(writer)
@@ -1655,7 +1683,14 @@ class Server:
         try:
             await self._before_direct_data(reader, writer, peer_id)
             while True:
-                packet = await read_data(reader, writer, mark_data_plane_rx, handle_tpp, pong=mark_data_plane_pong)
+                packet = await read_data(
+                    reader,
+                    writer,
+                    mark_data_plane_rx,
+                    handle_tpp,
+                    pong=mark_data_plane_pong,
+                    addr_control=handle_addr_control,
+                )
                 packet_count += 1
                 if packet_count == 1:
                     async with self._direct_adoption_lock:
@@ -1745,6 +1780,8 @@ class Server:
 
     async def _after_direct_data(self, peer_id: str) -> None:
         """Hook called when the owning direct stream has disconnected."""
+        self._assigned_peer_ipv4.pop(peer_id, None)
+        self._assigned_peer_iid6.pop(peer_id, None)
 
     def _add_bytes(self, peer_id: str, column: str, amount: int) -> None:
         if column not in {"rx_bytes", "tx_bytes"}:
@@ -2156,22 +2193,6 @@ class Server:
                     loop.remove_reader(self.tun.fd)
 
     async def _handle_peer_packet(self, packet: bytes, writer, peer_id: str) -> None:
-        payload = extract_dhcp_payload(packet)
-        if payload is not None:
-            reply = self.dhcp.handle(payload)
-            if reply is not None:
-                response = build_dhcp_packet(
-                    reply, self.config.server_ipv4,
-                    ipaddress.ip_address("255.255.255.255"),
-                )
-                await self._write_data(writer, response)
-                self._add_bytes(peer_id, "tx_bytes", len(response))
-            return
-        if is_router_solicitation(packet):
-            response = self._ra_packet(ipv6_source(packet) or ALL_NODES)
-            await self._write_data(writer, response)
-            self._add_bytes(peer_id, "tx_bytes", len(response))
-            return
         destination_peer = self._peer_for_packet(packet)
         destination_writer = self.direct_writers.get(destination_peer) if destination_peer else None
         if destination_writer is not None and destination_peer != peer_id:
@@ -2395,7 +2416,7 @@ class Server:
         self.exit_node.apply()
 
         await self._announce_overlay_update()
-        await self._broadcast_direct(self._ra_packet())
+        await self._broadcast_addr_info()
 
     async def _switch_to_ipv6_fallback(self) -> None:
         self._use_ipv6_fallback()
@@ -2410,7 +2431,25 @@ class Server:
         self.exit_node.apply()
 
         await self._announce_overlay_update()
-        await self._broadcast_direct(self._ra_packet())
+        await self._broadcast_addr_info()
+
+    async def _broadcast_addr_info(self) -> None:
+        """Push updated TPCP ADDR-INFO to all connected peers immediately on prefix/address change."""
+        for peer_id, writer in list(self.direct_writers.items()):
+            assignment = self._assignment_for_peer(peer_id)
+            response = encode_addr_info(assignment)
+            try:
+                writer.write(response)
+                await writer.drain()
+                self._add_bytes(peer_id, "tx_bytes", len(response))
+                self.store.update_peer(
+                    peer_id,
+                    overlay_ipv4=str(assignment.ipv4),
+                    overlay_ipv6=str(assignment.ipv6),
+                )
+            except (ConnectionError, OSError):
+                LOG.debug("ADDR-INFO broadcast failed for peer %s", peer_id, exc_info=True)
+        self._load_overlay_peer_index()
 
     async def _announce_overlay_update(self) -> None:
         """Publish the effective server addresses after a PD transition."""
@@ -2429,34 +2468,57 @@ class Server:
             self._active_server_ipv6,
         )
 
-    def _ra_packet(self, destination: ipaddress.IPv6Address = ALL_NODES) -> bytes:
-        router_lifetime = (
-            self.config.router_lifetime_seconds
-            if self.config.exit_node_enabled
-            else 0
-        )
-        return build_router_advertisement(
-            self._active_server_ipv6,
-            self._active_ipv6_prefix,
-            router_lifetime,
-            self.config.preferred_lifetime_seconds,
-            self.config.valid_lifetime_seconds,
-            self.dns if self.config.exit_node_enabled else (),
-            destination,
-        )
-
-    async def _ra_loop(self) -> None:
+    @staticmethod
+    def _random_ipv6_iid(used: set[int]) -> int:
         while True:
-            await self._broadcast_direct(self._ra_packet())
-            await asyncio.sleep(self.config.ra_interval_seconds)
+            hextets = [secrets.randbelow(0xFFFF) + 1 for _ in range(4)]
+            iid = (hextets[0] << 48) | (hextets[1] << 32) | (hextets[2] << 16) | hextets[3]
+            if ((iid >> 24) & 0xFFFF) != 0xFFFE and iid not in {0, 1} and iid not in used:
+                return iid
 
-    async def _broadcast_direct(self, packet: bytes) -> None:
-        for peer_id, writer in list(self.direct_writers.items()):
-            try:
-                await self._write_data(writer, packet)
-                self._add_bytes(peer_id, "tx_bytes", len(packet))
-            except (ConnectionError, OSError):
-                LOG.debug("Direct broadcast failed for peer %s", peer_id, exc_info=True)
+    def _random_ipv4_host(self, used: set[ipaddress.IPv4Address]) -> ipaddress.IPv4Address:
+        start = int(self.config.pool_start)
+        end = int(self.config.pool_end)
+        span = end - start + 1
+        for _ in range(min(span * 2, 512)):
+            candidate = ipaddress.IPv4Address(start + secrets.randbelow(span))
+            if candidate != self.config.server_ipv4 and candidate not in used:
+                return candidate
+        for raw in range(start, end + 1):
+            candidate = ipaddress.IPv4Address(raw)
+            if candidate != self.config.server_ipv4 and candidate not in used:
+                return candidate
+        raise RuntimeError("No free IPv4 addresses available in configured pool")
+
+    def _assignment_for_peer(self, peer_id: str) -> PeerAddressAssignment:
+        ipv4 = self._assigned_peer_ipv4.get(peer_id)
+        if ipv4 is None:
+            used_v4 = set(self._assigned_peer_ipv4.values())
+            ipv4 = self._random_ipv4_host(used_v4)
+            self._assigned_peer_ipv4[peer_id] = ipv4
+        iid6 = self._assigned_peer_iid6.get(peer_id)
+        if iid6 is None:
+            used_v6 = set(self._assigned_peer_iid6.values())
+            iid6 = self._random_ipv6_iid(used_v6)
+            self._assigned_peer_iid6[peer_id] = iid6
+        ipv6 = ipaddress.IPv6Address(int(self._active_ipv6_prefix.network_address) | iid6)
+        dns_v4: tuple[str, ...] = ()
+        dns_v6: tuple[str, ...] = ()
+        if self.config.exit_node_enabled:
+            dns_v4 = tuple(addr for addr in self.dns if ipaddress.ip_address(addr).version == 4)
+            dns_v6 = tuple(addr for addr in self.dns if ipaddress.ip_address(addr).version == 6)
+        return PeerAddressAssignment(
+            ipv4=ipv4,
+            ipv4_prefix=self.config.ipv4_subnet.prefixlen,
+            ipv4_gateway=self.config.server_ipv4,
+            ipv6=ipv6,
+            ipv6_prefix=self._active_ipv6_prefix.prefixlen,
+            ipv6_gateway=self._active_server_ipv6,
+            ipv6_network=self._active_ipv6_prefix,
+            dns_ipv4=dns_v4,
+            dns_ipv6=dns_v6,
+            default_route=self.config.exit_node_enabled,
+        )
 
 
 def build_parser() -> argparse.ArgumentParser:

@@ -22,7 +22,7 @@ data class ControlMessage(
     }?.value
 
     fun encode(): ByteArray {
-        require(command.matches(Regex("[A-Z][A-Z0-9-]*"))) { "Invalid control command" }
+        require(command.matches(Regex("[A-Z][A-Z0-9-]*[?!]?"))) { "Invalid control command" }
         val text = buildString {
             append(CONTROL_PROTOCOL).append(' ').append(command).append("\r\n")
             fields.forEach { (name, value) ->
@@ -333,7 +333,7 @@ object TcpPeerProtocol {
     }
 
     fun writeDataPlaneControl(output: OutputStream, command: String) {
-        require(command == "PING" || command == "KEEPALIVE" || command == "PONG")
+        require(command == "PING" || command == "KEEPALIVE" || command == "PONG" || command == "IS-TCP-ALIVE?" || command == "TCP-IS-ALIVE!")
         output.write("TPCP/2 $command\r\n\r\n".toByteArray(StandardCharsets.US_ASCII))
         output.flush()
     }
@@ -352,6 +352,8 @@ object TcpPeerProtocol {
         output: OutputStream? = null,
         activity: (() -> Unit)? = null,
         pong: (() -> Unit)? = null,
+        addrControl: ((ControlMessage) -> Unit)? = null,
+        returnOnAddrControl: Boolean = false,
         tpp: ((String, Long, Long) -> Unit)? = null,
     ): ByteArray {
         while (true) {
@@ -399,7 +401,12 @@ object TcpPeerProtocol {
                             activity?.invoke()
                             continue
                         }
-                        "PONG" -> {
+                        "IS-TCP-ALIVE?" -> {
+                            output?.let { synchronized(it) { writeDataPlaneControl(it, "TCP-IS-ALIVE!") } }
+                            activity?.invoke()
+                            continue
+                        }
+                        "PONG", "TCP-IS-ALIVE!" -> {
                             pong?.invoke()
                             activity?.invoke()
                             continue
@@ -418,6 +425,12 @@ object TcpPeerProtocol {
                             activity?.invoke()
                             continue
                         }
+                        "ADDR-REQ", "ADDR-INFO" -> {
+                            addrControl?.invoke(control)
+                            activity?.invoke()
+                            if (returnOnAddrControl) return ByteArray(0)
+                            continue
+                        }
                         else -> throw ProtocolException("Invalid data-plane TPCP message")
                     }
                 }
@@ -432,6 +445,7 @@ object TcpPeerProtocol {
         output: OutputStream? = null,
         activity: (() -> Unit)? = null,
         pong: (() -> Unit)? = null,
+        addrControl: ((ControlMessage) -> Unit)? = null,
         tpp: ((String, Long, Long) -> Unit)? = null,
     ): Int {
         require(destination.size >= MAX_PACKET_SIZE)
@@ -473,7 +487,11 @@ object TcpPeerProtocol {
                             output?.let { synchronized(it) { writeDataPlaneControl(it, "PONG") } }
                             activity?.invoke()
                         }
-                        "PONG" -> {
+                        "IS-TCP-ALIVE?" -> {
+                            output?.let { synchronized(it) { writeDataPlaneControl(it, "TCP-IS-ALIVE!") } }
+                            activity?.invoke()
+                        }
+                        "PONG", "TCP-IS-ALIVE!" -> {
                             pong?.invoke()
                             activity?.invoke()
                         }
@@ -490,6 +508,10 @@ object TcpPeerProtocol {
                             tpp?.invoke(control.command, identifier, timestamp)
                             activity?.invoke()
                         }
+                        "ADDR-REQ", "ADDR-INFO" -> {
+                            addrControl?.invoke(control)
+                            activity?.invoke()
+                        }
                         else -> throw ProtocolException("Invalid data-plane TPCP message")
                     }
                 }
@@ -499,7 +521,7 @@ object TcpPeerProtocol {
 }
 
 private val directHeaderBuffer = object : ThreadLocal<ByteArray>() {
-    override fun initialValue() = ByteArray(256)
+    override fun initialValue() = ByteArray(1024)
 }
 private val ipHeaderBuffer = object : ThreadLocal<ByteArray>() {
     override fun initialValue() = ByteArray(60)
@@ -525,7 +547,7 @@ private fun InputStream.readDataPlaneTpcp(first: Int): ControlMessage {
         }
     }
     val message = TcpPeerProtocol.readControl(ByteArrayInputStream(bytes.copyOf(size)))
-    if (message.command !in setOf("PING", "KEEPALIVE", "PONG", "TPP-PING", "TPP-PONG"))
+    if (message.command !in setOf("PING", "KEEPALIVE", "PONG", "IS-TCP-ALIVE?", "TCP-IS-ALIVE!", "TPP-PING", "TPP-PONG", "ADDR-REQ", "ADDR-INFO"))
         throw ProtocolException("Invalid data-plane TPCP message")
     return message
 }

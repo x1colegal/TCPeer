@@ -82,7 +82,7 @@ private data class TunStreams(
     val output: FileOutputStream,
 )
 
-private class TunPacketSink(private val output: FileOutputStream) {
+private class TunPacketSink(@Volatile var output: FileOutputStream) {
     private val packets = Channel<ByteArray>(capacity = 2048)
 
     // Direct-socket readers must never block on a TUN write. A blocked
@@ -843,31 +843,32 @@ class TcpPeerVpnService : VpnService() {
 
         updateConnecting("Negotiating VPN IPv4 and IPv6 addresses.")
         val addresses = negotiateAddresses(directInput, directOutput, config)
+        currentAddressAssignment = addresses
         Log.i(
             TAG,
-            "Negotiated overlay addresses: IPv4=${addresses.first.address.hostAddress} " +
-                "IPv6=${addresses.second.address.hostAddress}"
+            "Negotiated overlay addresses: IPv4=${addresses.ipv4.hostAddress} " +
+                "IPv6=${addresses.ipv6.hostAddress}"
         )
 
         Log.i(TAG, "Sending Overlay-Update to coordinator")
 
         writeCoordinatorControl(controlOutput, ControlMessage("PEER-INFO", linkedMapOf(
             "Action" to "Overlay-Update",
-            "Overlay-IPv4" to (addresses.first.address.hostAddress ?: ""),
-            "Overlay-IPv6" to (addresses.second.address.hostAddress ?: ""),
+            "Overlay-IPv4" to (addresses.ipv4.hostAddress ?: ""),
+            "Overlay-IPv6" to (addresses.ipv6.hostAddress ?: ""),
         )))
 
         Log.i(TAG, "Overlay-Update sent to coordinator")
         writeCoordinatorControl(controlOutput, ControlMessage("PUNCH-SUCCESS", mapOf("Peer-ID" to targetPeerId)))
-        val descriptor = establishTunnel(config, addresses.first, addresses.second)
+        val descriptor = establishTunnel(config, addresses)
             ?: throw IllegalStateException("Android refused to establish the VPN interface")
         val tunStreams = publishTunnel(generation, descriptor)
         direct.soTimeout = 0
         val status = if (family == DirectFamily.IPV6) ConnectionStatus.TCP6_DIRECT else ConnectionStatus.TCP4_DIRECT
         TcpPeerRuntime.update { it.copy(
             status = status, endpoint = formatEndpoint(address, peerPort),
-            overlayIpv4 = addresses.first.address.hostAddress ?: "-",
-            overlayIpv6 = addresses.second.address.hostAddress ?: "-",
+            overlayIpv4 = addresses.ipv4.hostAddress ?: "-",
+            overlayIpv6 = addresses.ipv6.hostAddress ?: "-",
             connectedAtMillis = System.currentTimeMillis(),
             detail = "Direct ${if (family == DirectFamily.IPV6) "TCP6" else "TCP4"} peer-to-peer tunnel active.",
         ) }
@@ -915,14 +916,14 @@ class TcpPeerVpnService : VpnService() {
                 acceptMeshConnections(
                     DirectFamily.IPV4,
                     config, advertisedIpv4, advertisedIpv6,
-                    addresses.second.address, peerOutputs, tunPackets,
+                    addresses.ipv6, peerOutputs, tunPackets,
                 )
             }
             val passiveIpv6AcceptJob = launch(Dispatchers.IO) {
                 acceptMeshConnections(
                     DirectFamily.IPV6,
                     config, advertisedIpv4, advertisedIpv6,
-                    addresses.second.address, peerOutputs, tunPackets,
+                    addresses.ipv6, peerOutputs, tunPackets,
                 )
             }
             val endpointMappingKeepaliveJob = launch(Dispatchers.IO) {
@@ -1180,7 +1181,7 @@ class TcpPeerVpnService : VpnService() {
                                         try {
                                             connectMeshPeer(
                                                 message, config, advertisedIpv4, advertisedIpv6,
-                                                addresses.second.address, peerOutputs, tunPackets,
+                                                addresses.ipv6, peerOutputs, tunPackets,
                                             )
                                         } finally {
                                             meshPunchActive.remove(punchPeer)
@@ -1262,11 +1263,14 @@ class TcpPeerVpnService : VpnService() {
 
             try {
                 exchangePackets(
+                    config,
+                    generation,
+                    controlOutput,
                     tunStreams.input,
                     direct,
                     BufferedInputStream(directInput, DIRECT_STREAM_BUFFER_BYTES),
                     primaryDataOutput,
-                    addresses.second.address,
+                    addresses.ipv6,
                     targetPeerId,
                     peerOutputs,
                     tunPackets,
@@ -1643,7 +1647,6 @@ class TcpPeerVpnService : VpnService() {
         tunPackets: TunPacketSink,
         length: Int = packet.size,
     ): Int {
-        if (AddressNegotiation.isRouterAdvertisement(packet)) return 0
         if (isHostIsolated(packet, length, overlayIpv6)) return 0
         if (!tunPackets.offer(packet, length))
             Log.w(TAG, "TUN receive queue full; dropping packet from peer_id=$peerId")
@@ -2299,76 +2302,57 @@ class TcpPeerVpnService : VpnService() {
         }
     }
 
+    @Volatile
+    private var currentAddressAssignment: com.tcppeer.android.protocol.PeerAddressAssignment? = null
+
     private fun negotiateAddresses(
         input: java.io.InputStream,
         output: java.io.OutputStream,
         config: VpnConfiguration,
-    ): Pair<com.tcppeer.android.protocol.DhcpOffer, com.tcppeer.android.protocol.SlaacConfiguration> {
-        val transactionId = AddressNegotiation.transactionId()
-        TcpPeerProtocol.writeData(output, AddressNegotiation.dhcpDiscover(config.peerId, transactionId))
+    ): com.tcppeer.android.protocol.PeerAddressAssignment {
+        output.write(AddressNegotiation.encodeAddrReq(config.peerId))
         output.flush()
-        TcpPeerProtocol.writeData(output, AddressNegotiation.routerSolicitation())
-        output.flush()
-        var offer: com.tcppeer.android.protocol.DhcpOffer? = null
-        var acknowledged: com.tcppeer.android.protocol.DhcpOffer? = null
-        var slaac: com.tcppeer.android.protocol.SlaacConfiguration? = null
+        var assignment: com.tcppeer.android.protocol.PeerAddressAssignment? = null
         val deadlineNanos = System.nanoTime() + 15_000_000_000L
-        var receivedFrames = 0
         while (System.nanoTime() < deadlineNanos) {
-            val packet = TcpPeerProtocol.readData(input, output)
-            receivedFrames += 1
-            var packetKind = "unrecognized"
-            if (offer == null) {
-                offer = AddressNegotiation.parseDhcpOffer(packet, transactionId)
-                if (offer != null) {
-                    packetKind = "DHCP-OFFER"
-                    TcpPeerProtocol.writeData(output, AddressNegotiation.dhcpRequest(config.peerId, offer!!))
-                    output.flush()
-                }
-            }
-            if (acknowledged == null) {
-                acknowledged = AddressNegotiation.parseDhcpAck(packet, transactionId)
-                if (acknowledged != null) packetKind = "DHCP-ACK"
-            }
-            if (slaac == null) {
-                slaac = AddressNegotiation.parseRouterAdvertisement(
-                    packet, ConfigurationStore(this).slaacInterfaceId(),
-                )
-                if (slaac != null) packetKind = "RA"
-            }
-            Log.i(TAG, "Address negotiation received $packetKind (${packet.size} bytes); offer=${offer != null} ack=${acknowledged != null} ra=${slaac != null}")
-            if (acknowledged != null && slaac != null) return acknowledged!! to slaac!!
+            TcpPeerProtocol.readData(
+                input,
+                output,
+                addrControl = { message ->
+                    if (message.command == "ADDR-INFO") {
+                        assignment = AddressNegotiation.parseAddrInfo(message)
+                    }
+                },
+                returnOnAddrControl = true,
+            )
+            if (assignment != null) return assignment!!
         }
-        throw ProtocolException(
-            "Address negotiation timed out after $receivedFrames frames " +
-                "(offer=${offer != null}, ack=${acknowledged != null}, ra=${slaac != null})",
-        )
+        throw ProtocolException("Address negotiation timed out waiting for ADDR-INFO")
     }
 
     private fun establishTunnel(
         config: VpnConfiguration,
-        ipv4: com.tcppeer.android.protocol.DhcpOffer,
-        ipv6: com.tcppeer.android.protocol.SlaacConfiguration,
+        assignment: com.tcppeer.android.protocol.PeerAddressAssignment,
     ): ParcelFileDescriptor? {
         val builder = Builder()
             .setSession("TCPeer")
             .setMtu(config.mtu)
             .setBlocking(true)
-            .addAddress(ipv4.address, ipv4.prefixLength)
-            .addAddress(ipv6.address, ipv6.prefixLength)
-        val effectiveUseExitNode = config.useExitNode && ipv6.routerLifetimeSeconds > 0
-        if (config.useExitNode && ipv6.routerLifetimeSeconds == 0) {
-            Log.i(TAG, "Exit Node disabled internet forwarding (router_lifetime=0); keeping PeerNet routes only")
+            .addAddress(assignment.ipv4, assignment.ipv4PrefixLength)
+            .addAddress(assignment.ipv6, assignment.ipv6PrefixLength)
+        val effectiveUseExitNode = config.useExitNode && assignment.defaultRoute
+        if (config.useExitNode && !assignment.defaultRoute) {
+            Log.i(TAG, "Exit Node disabled internet forwarding (Default-Route=no); keeping PeerNet routes only")
         }
         if (!effectiveUseExitNode) {
             builder
-                .addRoute(networkAddress(ipv4.address, ipv4.prefixLength), ipv4.prefixLength)
-                .addRoute(ipv6.prefix, ipv6.prefixLength)
+                .addRoute(networkAddress(assignment.ipv4, assignment.ipv4PrefixLength), assignment.ipv4PrefixLength)
+                .addRoute(assignment.ipv6Prefix, assignment.ipv6PrefixLength)
         }
-        preserveLocalNetworkAccess(builder, ipv4.address, ipv6.address, effectiveUseExitNode)
+        preserveLocalNetworkAccess(builder, assignment.ipv4, assignment.ipv6, effectiveUseExitNode)
         excludeAndroidAuto(builder)
         if (effectiveUseExitNode) {
-            (ipv4.dns + ipv6.dns).distinctBy { it.hostAddress }.forEach(builder::addDnsServer)
+            assignment.dns.distinctBy { it.hostAddress }.forEach(builder::addDnsServer)
         }
         return builder.establish()
     }
@@ -2453,6 +2437,9 @@ class TcpPeerVpnService : VpnService() {
     }
 
     private suspend fun exchangePackets(
+        config: VpnConfiguration,
+        generation: Long,
+        controlOutput: java.io.OutputStream,
         tunInput: FileInputStream,
         directSocket: Socket,
         directInput: java.io.InputStream,
@@ -2462,6 +2449,7 @@ class TcpPeerVpnService : VpnService() {
         peerOutputs: ConcurrentHashMap<String, java.io.OutputStream>,
         tunPackets: TunPacketSink,
     ) = coroutineScope {
+        val currentTunInput = java.util.concurrent.atomic.AtomicReference(tunInput)
         val lastDataPlaneRx = AtomicLong(System.nanoTime())
         pendingTppPings.clear()
         val pendingTxBytes = AtomicLong(0)
@@ -2508,21 +2496,47 @@ class TcpPeerVpnService : VpnService() {
             val buffer = ByteArray(65_535)
             var byteBatch = 0L
             var packetBatch = 0
-            val tunPoll = StructPollfd().apply {
-                fd = tunInput.fd
+            var activeInput = currentTunInput.get()
+            var tunPoll = StructPollfd().apply {
+                fd = activeInput.fd
                 events = OsConstants.POLLIN.toShort()
             }
 
             while (currentCoroutineContext().isActive) {
+                val latestInput = currentTunInput.get()
+                if (latestInput !== activeInput) {
+                    activeInput = latestInput
+                    tunPoll = StructPollfd().apply {
+                        fd = activeInput.fd
+                        events = OsConstants.POLLIN.toShort()
+                    }
+                }
                 tunPoll.revents = 0
-                if (Os.poll(arrayOf(tunPoll), TUN_POLL_MS) == 0) continue
+                val ready = try {
+                    Os.poll(arrayOf(tunPoll), TUN_POLL_MS)
+                } catch (err: Exception) {
+                    if (currentTunInput.get() !== activeInput) continue
+                    throw err
+                }
+                if (ready == 0) continue
                 if (!currentCoroutineContext().isActive) break
                 val terminalEvents = OsConstants.POLLERR or OsConstants.POLLHUP or OsConstants.POLLNVAL
-                if ((tunPoll.revents.toInt() and terminalEvents) != 0) break
+                if ((tunPoll.revents.toInt() and terminalEvents) != 0) {
+                    if (currentTunInput.get() !== activeInput) continue
+                    break
+                }
                 if ((tunPoll.revents.toInt() and OsConstants.POLLIN) == 0) continue
-                val count = tunInput.read(buffer)
+                val count = try {
+                    activeInput.read(buffer)
+                } catch (err: Exception) {
+                    if (currentTunInput.get() !== activeInput) continue
+                    throw err
+                }
 
-                if (count < 0) break
+                if (count < 0) {
+                    if (currentTunInput.get() !== activeInput) continue
+                    break
+                }
                 if (count == 0) continue
 
                 val destination = packetDestination(buffer, count)
@@ -2606,6 +2620,21 @@ class TcpPeerVpnService : VpnService() {
             output = directOutput,
             lastPong = lastDataPlanePong,
         )
+        val addressRefreshJob = launch(Dispatchers.IO) {
+            try {
+                while (true) {
+                    delay(30_000)
+                    synchronized(directOutput) {
+                        directOutput.write(AddressNegotiation.encodeAddrReq(config.peerId))
+                        directOutput.flush()
+                    }
+                }
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                Log.w(TAG, "30s ADDR-REQ refresh failed; closing direct socket", error)
+                closeQuietly(directSocket)
+            }
+        }
         val peerToTun = launch(Dispatchers.IO) {
             val packet = ByteArray(65_535)
             var byteBatch = 0L
@@ -2617,6 +2646,47 @@ class TcpPeerVpnService : VpnService() {
                     directOutput,
                     { lastDataPlaneRx.set(System.nanoTime()) },
                     { lastDataPlanePong.set(System.nanoTime()) },
+                    addrControl = { message ->
+                        if (message.command == "ADDR-INFO") {
+                            val updated = AddressNegotiation.parseAddrInfo(message)
+                            if (updated != currentAddressAssignment) {
+                                val newDescriptor = establishTunnel(config, updated)
+                                if (newDescriptor != null) {
+                                    val newStreams = publishTunnel(generation, newDescriptor)
+                                    tunPackets.output = newStreams.output
+                                    currentTunInput.set(newStreams.input)
+                                    currentAddressAssignment = updated
+                                    TcpPeerRuntime.update {
+                                        it.copy(
+                                            overlayIpv4 = updated.ipv4.hostAddress ?: "-",
+                                            overlayIpv6 = updated.ipv6.hostAddress ?: "-",
+                                        )
+                                    }
+                                    runCatching {
+                                        writeCoordinatorControl(
+                                            controlOutput,
+                                            ControlMessage(
+                                                "PEER-INFO",
+                                                linkedMapOf(
+                                                    "Action" to "Overlay-Update",
+                                                    "Overlay-IPv4" to (updated.ipv4.hostAddress ?: ""),
+                                                    "Overlay-IPv6" to (updated.ipv6.hostAddress ?: ""),
+                                                ),
+                                            ),
+                                        )
+                                    }.onFailure { err ->
+                                        Log.w(TAG, "Failed to send Overlay-Update after TUN update: ${err.message}")
+                                    }
+                                    Log.i(
+                                        TAG,
+                                        "Updated Android VPN TUN in-place " +
+                                            "IPv4=${updated.ipv4.hostAddress}/${updated.ipv4PrefixLength} " +
+                                            "IPv6=${updated.ipv6.hostAddress}/${updated.ipv6PrefixLength}",
+                                    )
+                                }
+                            }
+                        }
+                    },
                 ) { command, identifier, timestamp ->
                     handleTppControl(primaryPeerId, command, identifier)
                 }
@@ -2658,6 +2728,7 @@ class TcpPeerVpnService : VpnService() {
             tunToPeer.cancel()
             peerToTun.cancel()
             pingRequests.cancel()
+            addressRefreshJob.cancel()
             dataPlaneLiveness.cancel()
             dataPlaneKeepalive.cancel()
             statistics.cancel()
@@ -2667,7 +2738,7 @@ class TcpPeerVpnService : VpnService() {
             // operation most likely to be blocked behind a dead underlay.
             // Closing the socket first also wakes both blocked read and write.
             closeQuietly(directSocket)
-            closeQuietly(tunInput)
+            closeQuietly(currentTunInput.get())
             if (android.os.SystemClock.elapsedRealtime() - establishedAtMs < 15_000L && !disconnectRequested.get()) {
                 val primaryFamily = if (directSocket.localAddress is Inet6Address) DirectFamily.IPV6 else DirectFamily.IPV4
                 rotateDirectPort(primaryFamily, activeDirectPorts[primaryFamily] ?: 7444, "primary-early-close")
@@ -2700,31 +2771,22 @@ class TcpPeerVpnService : VpnService() {
         output: java.io.OutputStream,
         lastPong: AtomicLong,
     ): Pair<Job, Job> {
-        val connectedAtNs = lastPong.get()
         val liveness = scope.launch(Dispatchers.IO) {
-            // Verify the newly established path immediately so CGNAT-killed or
-            // stale-RST connections fail within 8s instead of 55s.
-            try {
-                synchronized(output) { TcpPeerProtocol.writeDataPlaneControl(output, "PING") }
-            } catch (error: Exception) {
-                if (error is CancellationException) throw error
-                Log.w(TAG, "$label initial liveness probe failed; closing socket", error)
-                closeQuietly(socket)
-                return@launch
-            }
-            delay(3_000)
-            if (lastPong.get() <= connectedAtNs) {
+            // Verify the newly established path 4 times with IS-TCP-ALIVE?
+            // so any immediate or delayed CGNAT RST/stale mapping drops fast.
+            for (attempt in 1..4) {
+                val probeSentAtNs = System.nanoTime()
                 try {
-                    synchronized(output) { TcpPeerProtocol.writeDataPlaneControl(output, "PING") }
+                    synchronized(output) { TcpPeerProtocol.writeDataPlaneControl(output, "IS-TCP-ALIVE?") }
                 } catch (error: Exception) {
                     if (error is CancellationException) throw error
-                    Log.w(TAG, "$label startup retry probe failed; closing socket", error)
+                    Log.w(TAG, "$label IS-TCP-ALIVE? send failed on probe $attempt/4; closing socket", error)
                     closeQuietly(socket)
                     return@launch
                 }
-                delay(5_000)
-                if (lastPong.get() <= connectedAtNs) {
-                    Log.w(TAG, "$label startup PONG timeout (8s); closing stale/CGNAT-reset socket")
+                delay(2_000)
+                if (lastPong.get() < probeSentAtNs) {
+                    Log.w(TAG, "$label IS-TCP-ALIVE? timeout on probe $attempt/4; closing stale/CGNAT-reset socket")
                     closeQuietly(socket)
                     return@launch
                 }
@@ -3001,10 +3063,16 @@ class TcpPeerVpnService : VpnService() {
         }
         val input = ParcelFileDescriptor.AutoCloseInputStream(inputDescriptor)
         val output = ParcelFileDescriptor.AutoCloseOutputStream(outputDescriptor)
+        val prevTunnel = tunnel
+        val prevInput = tunnelInput
+        val prevOutput = tunnelOutput
         tunnel = descriptor
         tunnelInput = input
         tunnelOutput = output
         underlyingNetwork?.let { runCatching { setUnderlyingNetworks(arrayOf(it)) } }
+        closeQuietly(prevInput)
+        closeQuietly(prevOutput)
+        closeQuietly(prevTunnel)
         return TunStreams(input, output)
     }
 

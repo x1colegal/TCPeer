@@ -560,6 +560,13 @@ class Coordinator:
             target_id,
             network,
         )
+        for (peer_network, _), peer in list(self.peers.items()):
+            if peer_network != network:
+                continue
+            try:
+                await self.send(peer.writer, "PEER-INFO", Action="Removed", **{"Peer-ID": target_id})
+            except ConnectionError:
+                pass
         return existed or deleted
 
     async def _send_device_list(self, peer: RegisteredPeer) -> None:
@@ -834,15 +841,22 @@ class Coordinator:
         key = (family, pair)
         now = time.monotonic()
         last_at = self._last_pair_punch_at.get(key, 0.0)
-        idx = self._pool_cursor.get(key, 0)
-        if last_at > 0.0 and (now - last_at) < 35.0:
-            idx = (idx + 1) % max(len(left_pool), len(right_pool))
-        elif (now - last_at) > 300.0:
-            idx = 0
-        self._pool_cursor[key] = idx
+        prev_choice = self._pool_cursor.get(key)
+        left_local, left_pub = secrets.choice(left_pool)
+        right_local, right_pub = secrets.choice(right_pool)
+        if (
+            prev_choice is not None
+            and last_at > 0.0
+            and (now - last_at) < 35.0
+            and (len(left_pool) > 1 or len(right_pool) > 1)
+        ):
+            for _ in range(8):
+                if (left_local, right_local) != prev_choice:
+                    break
+                left_local, left_pub = secrets.choice(left_pool)
+                right_local, right_pub = secrets.choice(right_pool)
+        self._pool_cursor[key] = (left_local, right_local)
         self._last_pair_punch_at[key] = now
-        left_local, left_pub = left_pool[idx % len(left_pool)]
-        right_local, right_pub = right_pool[idx % len(right_pool)]
         return left_local, right_local, left_pub, right_pub
 
     @staticmethod
