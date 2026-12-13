@@ -384,7 +384,7 @@ class Server:
     def _direct_port_for(self, family: socket.AddressFamily) -> int:
         return self._active_direct_ports.get(family, self.config.direct_port)
 
-    def _rotate_direct_port(self, family: socket.AddressFamily, reason: str) -> int:
+    def _advance_port_pool_offset(self, family: socket.AddressFamily, reason: str) -> int:
         next_offset = (self._preferred_port_offsets.get(family, 0) + 1) % 8
         self._preferred_port_offsets[family] = next_offset
         next_port = self.config.direct_port + next_offset
@@ -1236,6 +1236,8 @@ class Server:
                     "Overlay-IPv4": overlay_ipv4,
                     "Overlay-IPv6": overlay_ipv6,
                     "IPv4-Connect-Ms": str(self._ipv4_connect_ms or ""),
+                    "IPv4-Port-Pool": self._format_port_pool(self._ipv4_port_pool),
+                    "IPv6-Port-Pool": self._format_port_pool(self._ipv6_port_pool),
                 }).encode())
                 await self._coordinator_writer.drain()
             except (ConnectionError, OSError):
@@ -1716,7 +1718,8 @@ class Server:
                 released_owner = True
             if released_owner:
                 if time.monotonic() - established_at < 15.0 and not getattr(self, "_stopping", False):
-                    self._rotate_direct_port(family, "early-close")
+                    self._advance_port_pool_offset(family, "early-close")
+                    await self._rotate_direct_port(family, "early-close")
                 await self._after_direct_data(peer_id)
             with self.store.connection:
                 self.store.connection.execute(
