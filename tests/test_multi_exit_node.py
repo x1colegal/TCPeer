@@ -120,6 +120,15 @@ class ClientHostRouteTests(unittest.TestCase):
         self.assertIn(("ip", "-4", "route", "replace", "10.60.0.2/32", "dev", "tcppeer-tun0"), calls)
         self.assertIn(("ip", "-6", "route", "replace", "2001:db8:2::2/128", "dev", "tcppeer-tun0"), calls)
 
+    def test_skips_host_routes_before_client_init_completes(self) -> None:
+        client = object.__new__(Client)
+        client.ip_to_peer = {}
+        client.peer_overlays = {}
+        with patch("tcppeer.client.subprocess.run") as mock_run:
+            client._index_peer_overlays("exit-2", "10.60.0.2", "2001:db8:2::2")
+
+        mock_run.assert_not_called()
+
     def test_skips_host_routes_for_in_subnet_or_offline_peer(self) -> None:
         client = self._make_client()
         with patch("tcppeer.client.subprocess.run") as mock_run:

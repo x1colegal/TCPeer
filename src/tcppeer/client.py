@@ -370,7 +370,8 @@ class Client(Server):
         self, peer_id: str, overlay_ipv4: str | None, overlay_ipv6: str | None,
     ) -> None:
         super()._index_peer_overlays(peer_id, overlay_ipv4, overlay_ipv6)
-        if not self._configured.is_set() or self._current_assignment is None:
+        configured = getattr(self, "_configured", None)
+        if configured is None or not configured.is_set() or getattr(self, "_current_assignment", None) is None:
             return
         if overlay_ipv4 and overlay_ipv4 != "-":
             try:
