@@ -24,6 +24,8 @@ if __package__ in {None, ""}:
 from tcppeer.address_negotiation import (
     PeerAddressAssignment,
     encode_addr_info,
+    encode_addr_req,
+    encode_get_addr,
     parse_addr_info,
 )
 from tcppeer.config import ConfigurationError, ServerConfig
@@ -241,6 +243,14 @@ class Server:
         self.dns = config.dns or discover_upstream_dns({config.tun_name})
         self._assigned_peer_ipv4: dict[str, ipaddress.IPv4Address] = {}
         self._assigned_peer_iid6: dict[str, int] = {}
+        for saved_peer_id, (saved_v4, saved_iid6) in self.store.peer_addresses().items():
+            if saved_v4:
+                try:
+                    self._assigned_peer_ipv4[saved_peer_id] = ipaddress.IPv4Address(saved_v4)
+                except ValueError:
+                    pass
+            if saved_iid6 is not None:
+                self._assigned_peer_iid6[saved_peer_id] = saved_iid6
         self.tun = TunDevice(config.tun_name, config.mtu)
         self.direct_writers: dict[str, object] = {}
         self._overlay_peer_index: dict[bytes, str] = {}
@@ -295,16 +305,26 @@ class Server:
         self._active_tcp_flows: dict[str, dict[tuple[int, bytes, int, bytes, int], int]] = {}
         self.exit_node = ExitNodeFirewall(config, config.tun_name)
         self._active_ipv6_prefix = config.ipv6_prefix
+        self._active_server_ipv4 = config.server_ipv4
         self._active_server_ipv6 = config.server_ipv6
         self._pd_active = False
         self._pd_interface: str | None = None
         self._pd_consecutive_failures = 0
+        self._primary_exit_peer_id: str | None = None
+        self._secondary_exit_assigned = False
+        self._secondary_exit_assignment: PeerAddressAssignment | None = None
 
     def _registration_role(self) -> str:
         return "Exit-Node"
 
     def _registration_overlays(self) -> tuple[str, str]:
-        return str(self.config.server_ipv4), str(self._active_server_ipv6)
+        return str(self._active_server_ipv4), str(self._active_server_ipv6)
+
+    def _configure_tunnel(self) -> None:
+        self.tun.configure(
+            str(self._active_server_ipv4), self.config.ipv4_subnet.prefixlen,
+            str(self._active_server_ipv6), self._active_ipv6_prefix.prefixlen,
+        )
 
     async def run(self) -> None:
         configure_tcp_socket_buffer_limits()
@@ -312,10 +332,7 @@ class Server:
 
         await self._configure_initial_ipv6()
 
-        self.tun.configure(
-            str(self.config.server_ipv4), self.config.ipv4_subnet.prefixlen,
-            str(self._active_server_ipv6), self._active_ipv6_prefix.prefixlen,
-        )
+        self._configure_tunnel()
         self.exit_node.interface = self.tun.name
         self.exit_node.apply()
         try:
@@ -345,6 +362,7 @@ class Server:
                 asyncio.create_task(self._pd_loop(), name="prefix-delegation"),
                 asyncio.create_task(self._address_change_loop(), name="address-change"),
                 asyncio.create_task(self._endpoint_mapping_loop(), name="endpoint-mapping"),
+                asyncio.create_task(self._exit_node_address_refresh_loop(), name="exit-node-addr-refresh"),
             }
             done, pending = await asyncio.wait(self._tasks, return_when=asyncio.FIRST_EXCEPTION)
             for task in pending:
@@ -826,6 +844,17 @@ class Server:
                     if (
                         peer_id != self.config.peer_id
                         and message.get("Online") == "yes"
+                        and message.get("Role") == "Exit-Node"
+                        and not self._is_client_node()
+                    ):
+                        await self._resolve_exit_node_ip_conflict(
+                            peer_id,
+                            message.get("Overlay-IPv4") or "",
+                            message.get("Overlay-IPv6") or "",
+                        )
+                    if (
+                        peer_id != self.config.peer_id
+                        and message.get("Online") == "yes"
                         and peer_id not in self.direct_writers
                         and self._direct_connect_tasks.get(peer_id) is None
                     ):
@@ -849,6 +878,86 @@ class Server:
                 LOG.warning("Coordinator error: %s", message.get("Reason", "unspecified error"))
             elif message.command in {"DISCONNECT", "AUTH-ERROR"}:
                 raise ConnectionError(message.get("Reason", "coordinator disconnected"))
+
+    def _is_client_node(self) -> bool:
+        return False
+
+    async def _resolve_exit_node_ip_conflict(
+        self,
+        other_peer_id: str,
+        other_ipv4: str,
+        other_ipv6: str,
+    ) -> None:
+        if self.config.peer_id <= other_peer_id:
+            return
+        if self._primary_exit_peer_id is None or other_peer_id < self._primary_exit_peer_id:
+            self._primary_exit_peer_id = other_peer_id
+            self._secondary_exit_assigned = False
+            self._secondary_exit_assignment = None
+        if self._primary_exit_peer_id != other_peer_id:
+            return
+        writer = self.direct_writers.get(other_peer_id)
+        if writer is not None and not getattr(writer, "is_closing", lambda: False)():
+            msg = encode_get_addr(self.config.peer_id) if self._secondary_exit_assigned else encode_addr_req(self.config.peer_id)
+            writer.write(msg)
+            await writer.drain()
+
+    async def _handle_addr_info(self, control: ControlMessage, peer_id: str | None = None) -> None:
+        if self._primary_exit_peer_id is None:
+            return
+        if peer_id is not None and peer_id != self._primary_exit_peer_id:
+            return
+        assignment = parse_addr_info(control)
+        old_assignment = self._secondary_exit_assignment
+        if assignment == old_assignment:
+            return
+        if old_assignment is not None:
+            if old_assignment.ipv4 != assignment.ipv4 or old_assignment.ipv4_prefix != assignment.ipv4_prefix:
+                self.tun.remove_address(str(old_assignment.ipv4), old_assignment.ipv4_prefix)
+            if old_assignment.ipv6 != assignment.ipv6 or old_assignment.ipv6_prefix != assignment.ipv6_prefix:
+                self.tun.remove_address(str(old_assignment.ipv6), old_assignment.ipv6_prefix)
+        self._secondary_exit_assignment = assignment
+        self._secondary_exit_assigned = True
+        self.tun.configure(
+            str(assignment.ipv4),
+            assignment.ipv4_prefix,
+            str(assignment.ipv6),
+            assignment.ipv6_prefix,
+        )
+        writer = self._coordinator_writer
+        if writer is not None and not writer.is_closing():
+            writer.write(ControlMessage("PEER-INFO", {
+                "Action": "Overlay-Update",
+                "Overlay-IPv4": str(assignment.ipv4),
+                "Overlay-IPv6": str(assignment.ipv6),
+            }).encode())
+            await writer.drain()
+        LOG.info(
+            "Added Exit-Node peer addresses from primary %s: IPv4=%s/%s IPv6=%s/%s (kept own IPv4=%s IPv6=%s)",
+            self._primary_exit_peer_id,
+            assignment.ipv4,
+            assignment.ipv4_prefix,
+            assignment.ipv6,
+            assignment.ipv6_prefix,
+            self._active_server_ipv4,
+            self._active_server_ipv6,
+        )
+
+    async def _exit_node_address_refresh_loop(self) -> None:
+        while True:
+            await asyncio.sleep(30)
+            primary_id = self._primary_exit_peer_id
+            if not primary_id:
+                continue
+            writer = self.direct_writers.get(primary_id)
+            if writer is None or writer.is_closing():
+                continue
+            try:
+                msg = encode_get_addr(self.config.peer_id) if self._secondary_exit_assigned else encode_addr_req(self.config.peer_id)
+                writer.write(msg)
+                await writer.drain()
+            except (ConnectionError, OSError):
+                LOG.debug("Failed to send 30s Exit-Node GET-ADDR to %s", primary_id, exc_info=True)
 
     def _remove_deleted_peer(self, peer_id: str, *, reload_index: bool = True) -> None:
         self.store.delete_client(peer_id)
@@ -922,10 +1031,12 @@ class Server:
             self._schedule_reset_peer_tcp_flows(peer_id)
 
     def _load_overlay_peer_index(self) -> None:
-        for row in self.store.connection.execute(
-            "SELECT peer_id, overlay_ipv4, overlay_ipv6 FROM peers",
-        ):
-            self._index_peer_overlays(str(row[0]), row[1], row[2])
+        for row in self.store.list_table("peers"):
+            self._index_peer_overlays(
+                str(row["peer_id"]),
+                row.get("overlay_ipv4"),
+                row.get("overlay_ipv6"),
+            )
 
     def _index_peer_overlays(
         self, peer_id: str, overlay_ipv4: str | None, overlay_ipv6: str | None,
@@ -1596,9 +1707,9 @@ class Server:
             if control.command == "ADDR-INFO":
                 handler = getattr(self, "_handle_addr_info", None)
                 if handler is not None:
-                    await handler(control)
+                    await handler(control, peer_id=peer_id)
                 return
-            if control.command != "ADDR-REQ":
+            if control.command not in {"ADDR-REQ", "GET-ADDR"}:
                 return
             assignment = self._assignment_for_peer(peer_id)
             response = encode_addr_info(assignment)
@@ -1675,11 +1786,13 @@ class Server:
 
         liveness_task = asyncio.create_task(data_plane_liveness())
         keepalive_task = asyncio.create_task(data_plane_keepalive())
-        with self.store.connection:
-            self.store.connection.execute(
-                "INSERT INTO sessions(session_id, peer_id, family, endpoint, state, started_at) VALUES(?, ?, ?, ?, 'connected', ?)",
-                (session_id, peer_id, 6 if family == socket.AF_INET6 else 4, endpoint, started_at),
-            )
+        self.store.start_session(
+            session_id,
+            peer_id,
+            6 if family == socket.AF_INET6 else 4,
+            endpoint,
+            started_at,
+        )
         try:
             await self._before_direct_data(reader, writer, peer_id)
             while True:
@@ -1756,11 +1869,7 @@ class Server:
                     self._advance_port_pool_offset(family, "early-close")
                     await self._rotate_direct_port(family, "early-close")
                 await self._after_direct_data(peer_id)
-            with self.store.connection:
-                self.store.connection.execute(
-                    "UPDATE sessions SET state='disconnected', ended_at=? WHERE session_id=?",
-                    (int(time.time()), session_id),
-                )
+            self.store.end_session(session_id, int(time.time()))
             LOG.info(
                 "direct-adopt close ts=%.6f peer_id=%s family=%s attempt=%s initiated=%s fd=%s local=%s remote=%s packets=%s reason=stream-ended",
                 time.time(),
@@ -1776,12 +1885,14 @@ class Server:
             _close_with_reset(writer)
 
     async def _before_direct_data(self, reader, writer, peer_id: str) -> None:
-        """Hook for clients that must negotiate overlay addresses first."""
+        """Hook for clients (and secondary Exit Nodes) that must negotiate overlay addresses first."""
+        if peer_id == self._primary_exit_peer_id:
+            msg = encode_get_addr(self.config.peer_id) if self._secondary_exit_assigned else encode_addr_req(self.config.peer_id)
+            writer.write(msg)
+            await writer.drain()
 
     async def _after_direct_data(self, peer_id: str) -> None:
         """Hook called when the owning direct stream has disconnected."""
-        self._assigned_peer_ipv4.pop(peer_id, None)
-        self._assigned_peer_iid6.pop(peer_id, None)
 
     def _add_bytes(self, peer_id: str, column: str, amount: int) -> None:
         if column not in {"rx_bytes", "tx_bytes"}:
@@ -1793,12 +1904,7 @@ class Server:
         pending, self._byte_counters = self._byte_counters, {}
         if not pending:
             return
-        with self.store.connection:
-            for (peer_id, column), amount in pending.items():
-                self.store.connection.execute(
-                    f"UPDATE peers SET {column} = {column} + ?, updated_at = ? WHERE peer_id = ?",
-                    (amount, int(time.time()), peer_id),
-                )
+        self.store.increment_peer_counters(pending)
 
     async def _statistics_loop(self) -> None:
         while True:
@@ -2404,7 +2510,7 @@ class Server:
         self._pd_interface = interface
 
         self.tun.configure(
-            str(self.config.server_ipv4),
+            str(self._active_server_ipv4),
             self.config.ipv4_subnet.prefixlen,
             str(self._active_server_ipv6),
             self._active_ipv6_prefix.prefixlen,
@@ -2422,7 +2528,7 @@ class Server:
         self._use_ipv6_fallback()
 
         self.tun.configure(
-            str(self.config.server_ipv4),
+            str(self._active_server_ipv4),
             self.config.ipv4_subnet.prefixlen,
             str(self._active_server_ipv6),
             self._active_ipv6_prefix.prefixlen,
@@ -2434,9 +2540,13 @@ class Server:
         await self._broadcast_addr_info()
 
     async def _broadcast_addr_info(self) -> None:
-        """Push updated TPCP ADDR-INFO to all connected peers immediately on prefix/address change."""
+        """Push updated TPCP ADDR-INFO to connected peers and refresh offline addresses in addresses.tpsf."""
+        for peer_id in list(self._assigned_peer_iid6.keys()):
+            if peer_id not in self.direct_writers:
+                self._assignment_for_peer(peer_id)
         for peer_id, writer in list(self.direct_writers.items()):
             assignment = self._assignment_for_peer(peer_id)
+            self.store.set_peer_address(peer_id, str(assignment.ipv4), str(assignment.ipv6))
             response = encode_addr_info(assignment)
             try:
                 writer.write(response)
@@ -2458,13 +2568,13 @@ class Server:
             return
         writer.write(ControlMessage("PEER-INFO", {
             "Action": "Overlay-Update",
-            "Overlay-IPv4": str(self.config.server_ipv4),
+            "Overlay-IPv4": str(self._active_server_ipv4),
             "Overlay-IPv6": str(self._active_server_ipv6),
         }).encode())
         await writer.drain()
         LOG.info(
             "Published updated PeerNet addresses IPv4=%s IPv6=%s",
-            self.config.server_ipv4,
+            self._active_server_ipv4,
             self._active_server_ipv6,
         )
 
@@ -2482,26 +2592,30 @@ class Server:
         span = end - start + 1
         for _ in range(min(span * 2, 512)):
             candidate = ipaddress.IPv4Address(start + secrets.randbelow(span))
-            if candidate != self.config.server_ipv4 and candidate not in used:
+            if candidate != self._active_server_ipv4 and candidate not in used:
                 return candidate
         for raw in range(start, end + 1):
             candidate = ipaddress.IPv4Address(raw)
-            if candidate != self.config.server_ipv4 and candidate not in used:
+            if candidate != self._active_server_ipv4 and candidate not in used:
                 return candidate
         raise RuntimeError("No free IPv4 addresses available in configured pool")
 
     def _assignment_for_peer(self, peer_id: str) -> PeerAddressAssignment:
+        changed = False
         ipv4 = self._assigned_peer_ipv4.get(peer_id)
         if ipv4 is None:
             used_v4 = set(self._assigned_peer_ipv4.values())
             ipv4 = self._random_ipv4_host(used_v4)
             self._assigned_peer_ipv4[peer_id] = ipv4
+            changed = True
         iid6 = self._assigned_peer_iid6.get(peer_id)
         if iid6 is None:
             used_v6 = set(self._assigned_peer_iid6.values())
             iid6 = self._random_ipv6_iid(used_v6)
             self._assigned_peer_iid6[peer_id] = iid6
+            changed = True
         ipv6 = ipaddress.IPv6Address(int(self._active_ipv6_prefix.network_address) | iid6)
+        self.store.set_peer_address(peer_id, str(ipv4), str(ipv6))
         dns_v4: tuple[str, ...] = ()
         dns_v6: tuple[str, ...] = ()
         if self.config.exit_node_enabled:
@@ -2510,7 +2624,7 @@ class Server:
         return PeerAddressAssignment(
             ipv4=ipv4,
             ipv4_prefix=self.config.ipv4_subnet.prefixlen,
-            ipv4_gateway=self.config.server_ipv4,
+            ipv4_gateway=self._active_server_ipv4,
             ipv6=ipv6,
             ipv6_prefix=self._active_ipv6_prefix.prefixlen,
             ipv6_gateway=self._active_server_ipv6,

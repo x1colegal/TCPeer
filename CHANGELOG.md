@@ -2,6 +2,15 @@
 
 All notable changes to TCPeer are documented in this file.
 
+## [1.0-beta.127] - 2026-12-13
+
+### Changed
+- Use `TPCP/2 ADDR-REQ` for initial address acquisition and `TPCP/2 GET-ADDR` for the 30s periodic address refresh once addresses are already configured (`protocol.py`, `address_negotiation.py`, `server.py`, `client.py`, `TcpPeerProtocol.kt`, `AddressNegotiation.kt`, `TcpPeerVpnService.kt`).
+- Replace SQLite `.db` persistence with CP1252 `.tpsf` (TCPeer Storage File) in `state.py`, `coordinator_state.py`, `config.py`, `configurator.py`, `cli.py`, and `server.py` (with automatic `.db` -> `.tpsf` migration, separate `addresses.tpsf` with full IPv6 prefix, and live-only `sessions`).
+- Support multi-Exit-Node mesh & TPCP negotiation: secondary Exit Nodes and Linux/Android clients negotiate `TPCP/2 ADDR-REQ` / `GET-ADDR` (30s) with other online Exit Nodes to add secondary overlay addresses without removing their own/primary IPs, ignore `ADDR-INFO` from non-Exit-Node or non-target peers, and add `/32` + `/128` host routes for out-of-subnet mesh peers (`server.py`, `client.py`, `AddressNegotiation.kt`, `TcpPeerVpnService.kt`, `tests/test_multi_exit_node.py`, `AddressNegotiationTest.kt`, `TcpPeerProtocolTest.kt`).
+- Immediately update the IPv6 PD prefix for offline devices stored in `addresses.tpsf` when the Exit Node prefix changes (`server.py`).
+- Show `-` for offline peer IP columns in `tcppeer-devices list` (`coordinator.py`).
+
 ## [1.0-beta.126] - 2026-12-13
 
 ### Changed

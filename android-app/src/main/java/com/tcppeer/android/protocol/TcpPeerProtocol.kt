@@ -425,7 +425,7 @@ object TcpPeerProtocol {
                             activity?.invoke()
                             continue
                         }
-                        "ADDR-REQ", "ADDR-INFO" -> {
+                        "ADDR-REQ", "GET-ADDR", "ADDR-INFO" -> {
                             addrControl?.invoke(control)
                             activity?.invoke()
                             if (returnOnAddrControl) return ByteArray(0)
@@ -508,7 +508,7 @@ object TcpPeerProtocol {
                             tpp?.invoke(control.command, identifier, timestamp)
                             activity?.invoke()
                         }
-                        "ADDR-REQ", "ADDR-INFO" -> {
+                        "ADDR-REQ", "GET-ADDR", "ADDR-INFO" -> {
                             addrControl?.invoke(control)
                             activity?.invoke()
                         }
@@ -547,7 +547,7 @@ private fun InputStream.readDataPlaneTpcp(first: Int): ControlMessage {
         }
     }
     val message = TcpPeerProtocol.readControl(ByteArrayInputStream(bytes.copyOf(size)))
-    if (message.command !in setOf("PING", "KEEPALIVE", "PONG", "IS-TCP-ALIVE?", "TCP-IS-ALIVE!", "TPP-PING", "TPP-PONG", "ADDR-REQ", "ADDR-INFO"))
+    if (message.command !in setOf("PING", "KEEPALIVE", "PONG", "IS-TCP-ALIVE?", "TCP-IS-ALIVE!", "TPP-PING", "TPP-PONG", "ADDR-REQ", "GET-ADDR", "ADDR-INFO"))
         throw ProtocolException("Invalid data-plane TPCP message")
     return message
 }

@@ -126,8 +126,8 @@ def coordinator_text(instance: str | None = None) -> tuple[str, Path]:
     secret = ask("Network secret", secret=True)
     log_level = ask("Log level", "INFO").upper()
     default_db = (
-        f"/var/lib/tcppeer/coordinator-{instance}/state.db"
-        if instance else "/var/lib/tcppeer/coordinator/state.db"
+        f"/var/lib/tcppeer/coordinator-{instance}/state.tpsf"
+        if instance else "/var/lib/tcppeer/coordinator/state.tpsf"
     )
     state_db = Path(ask("Persistent device database", default_db))
     default_sock = (
@@ -201,8 +201,8 @@ def client_text(instance: str | None = None) -> tuple[str, Path]:
     tun_name = ask("TUN interface", default_tun)
     mtu = int(ask("MTU", "1400"))
     default_db = (
-        f"/var/lib/tcppeer/client-{instance}/state.db"
-        if instance else "/var/lib/tcppeer/client/state.db"
+        f"/var/lib/tcppeer/client-{instance}/state.tpsf"
+        if instance else "/var/lib/tcppeer/client/state.tpsf"
     )
     state_db = Path(ask("SQLite state path", default_db))
     default_sock = (
@@ -322,8 +322,8 @@ def server_text(instance: str | None = None) -> tuple[str, Path]:
         software_flow_offload = False
     log_level = ask("Log level", "INFO").upper()
     default_db = (
-        f"/var/lib/tcppeer/server-{instance}/state.db"
-        if instance else "/var/lib/tcppeer/server/state.db"
+        f"/var/lib/tcppeer/server-{instance}/state.tpsf"
+        if instance else "/var/lib/tcppeer/server/state.tpsf"
     )
     state_db = Path(ask("SQLite state path", default_db))
     default_sock = (

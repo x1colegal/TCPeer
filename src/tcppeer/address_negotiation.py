@@ -30,6 +30,10 @@ def encode_addr_req(peer_id: str) -> bytes:
     return ControlMessage("ADDR-REQ", {"Peer-ID": peer_id}).encode()
 
 
+def encode_get_addr(peer_id: str) -> bytes:
+    return ControlMessage("GET-ADDR", {"Peer-ID": peer_id}).encode()
+
+
 def encode_addr_info(assignment: PeerAddressAssignment) -> bytes:
     return ControlMessage(
         "ADDR-INFO",

@@ -102,7 +102,7 @@ class CoordinatorConfig:
     log_level: str = "INFO"
     max_message_size: int = 16384
     keepalive_seconds: int = 15
-    state_db: Path = Path("/var/lib/tcppeer/coordinator/state.db")
+    state_db: Path = Path("/var/lib/tcppeer/coordinator/state.tpsf")
     admin_socket: Path | None = None
 
     def effective_admin_socket(self) -> Path:
@@ -130,7 +130,7 @@ class CoordinatorConfig:
             log_level=str(runtime.get("log_level", "INFO")).upper(),
             max_message_size=int(runtime.get("max_message_size", 16384)),
             keepalive_seconds=int(runtime.get("keepalive_seconds", 15)),
-            state_db=Path(paths.get("state_db", "/var/lib/tcppeer/coordinator/state.db")),
+            state_db=Path(paths.get("state_db", "/var/lib/tcppeer/coordinator/state.tpsf")),
             admin_socket=Path(paths["admin_socket"]) if paths.get("admin_socket") else None,
         )
 
@@ -162,7 +162,7 @@ class ServerConfig:
     preferred_lifetime_seconds: int = 3600
     valid_lifetime_seconds: int = 86400
     dns: tuple[str, ...] = ()
-    state_db: Path = Path("/var/lib/tcppeer/server/state.db")
+    state_db: Path = Path("/var/lib/tcppeer/server/state.tpsf")
     admin_socket: Path | None = None
     log_level: str = "INFO"
     target_peer: str | None = None
@@ -245,7 +245,7 @@ class ServerConfig:
                 preferred_lifetime_seconds=int(ipv6.get("preferred_lifetime_seconds", 3600)),
                 valid_lifetime_seconds=int(ipv6.get("valid_lifetime_seconds", 86400)),
                 dns=tuple(str(item) for item in ipv6.get("dns", [])),
-                state_db=Path(paths.get("state_db", "/var/lib/tcppeer/server/state.db")),
+                state_db=Path(paths.get("state_db", "/var/lib/tcppeer/server/state.tpsf")),
                 admin_socket=Path(paths["admin_socket"]) if paths.get("admin_socket") else None,
                 log_level=str(runtime.get("log_level", "INFO")).upper(),
                 target_peer=direct.get("target_peer") or None,
@@ -279,7 +279,7 @@ class ClientConfig:
     direct_port: int = 7444
     tun_name: str = "tcppeer0"
     mtu: int = 1400
-    state_db: Path = Path("/var/lib/tcppeer/client/state.db")
+    state_db: Path = Path("/var/lib/tcppeer/client/state.tpsf")
     admin_socket: Path | None = None
     log_level: str = "INFO"
 
@@ -329,7 +329,7 @@ class ClientConfig:
                 direct_ipv4=direct.get("ipv4") or None, direct_ipv6=direct.get("ipv6") or None,
                 direct_port=_port(direct.get("port", 7444), "direct.port"),
                 tun_name=str(interface.get("name", "tcppeer0")), mtu=int(interface.get("mtu", 1400)),
-                state_db=Path(paths.get("state_db", "/var/lib/tcppeer/client/state.db")),
+                state_db=Path(paths.get("state_db", "/var/lib/tcppeer/client/state.tpsf")),
                 admin_socket=Path(paths["admin_socket"]) if paths.get("admin_socket") else None,
                 log_level=str(runtime.get("log_level", "INFO")).upper(),
             )

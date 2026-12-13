@@ -8,7 +8,6 @@ import select
 import struct
 import datetime as dt
 from pathlib import Path
-import sqlite3
 import sys
 import time
 import socket
@@ -17,11 +16,7 @@ if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tcppeer.config import ClientConfig, ConfigurationError, ServerConfig
-
-
-def _rows(connection: sqlite3.Connection, query: str) -> list[sqlite3.Row]:
-    connection.row_factory = sqlite3.Row
-    return list(connection.execute(query))
+from tcppeer.state import StateStore
 
 
 def _format_endpoint(val: str | None) -> str:
@@ -37,15 +32,15 @@ def _format_endpoint(val: str | None) -> str:
     return val
 
 
-def _print_table(rows: list[sqlite3.Row], columns: list[str]) -> None:
+def _print_table(rows: list[dict], columns: list[str]) -> None:
     if not rows:
         print("No records.")
         return
     values = [
         [
             _format_endpoint(str(row[column]))
-            if column == "endpoint" and row[column] not in {None, ""}
-            else str(row[column] if row[column] not in {None, ""} else "-")
+            if column == "endpoint" and row.get(column) not in {None, ""}
+            else str(row[column] if row.get(column) not in {None, ""} else "-")
             for column in columns
         ]
         for row in rows
@@ -87,22 +82,28 @@ def _load_config(path: str | Path) -> LinuxConfig:
 
 
 def run_command(config: LinuxConfig, command: str, use_peer_id: bool = False) -> None:
-    connection = sqlite3.connect(f"file:{config.state_db}?mode=ro", uri=True)
+    store = StateStore(config.state_db, read_only=True)
     try:
         if command in {"status", "peers", "addresses", "transport", "stats"}:
-            peers = _rows(connection, "SELECT COALESCE(NULLIF(display_name, ''), peer_id) AS name, CASE WHEN online = 1 THEN 'Online' ELSE 'Offline' END AS status, * FROM peers ORDER BY name")
+            raw_peers = store.list_table("peers")
+            peers = []
+            for row in raw_peers:
+                entry = dict(row)
+                display = str(entry.get("display_name") or "").strip()
+                entry["name"] = display or str(entry.get("peer_id") or "")
+                entry["status"] = "Online" if entry.get("online") == 1 else "Offline"
+                peers.append(entry)
+            peers.sort(key=lambda item: str(item["name"]))
             identity = "peer_id" if use_peer_id else "name"
             if command == "status":
                 connected = sum(
-                    row["transport"] not in {None, "", "-", "Disconnected", "No Direct Connection"}
-                    and row["endpoint"] not in {None, "", "-"}
+                    row.get("transport") not in {None, "", "-", "Disconnected", "No Direct Connection"}
+                    and row.get("endpoint") not in {None, "", "-"}
                     for row in peers
                 )
                 role = "Client" if isinstance(config, ClientConfig) else "Server"
-                name_row = connection.execute(
-                    "SELECT value FROM metadata WHERE key='device_name'",
-                ).fetchone()
-                print(f"{role} device name: {name_row[0] if name_row else config.peer_id}")
+                device_name = store.metadata("device_name")
+                print(f"{role} device name: {device_name or config.peer_id}")
                 print(f"{role} peer ID: {config.peer_id}")
                 print(f"TUN interface: {config.tun_name}")
                 print(f"Connected peers: {connected}")
@@ -115,11 +116,13 @@ def run_command(config: LinuxConfig, command: str, use_peer_id: bool = False) ->
             else:
                 _print_table(peers, [identity, "rx_bytes", "tx_bytes", "connected_at"])
         elif command == "leases":
-            _print_table(_rows(connection, "SELECT * FROM leases ORDER BY address"), ["client_id", "address", "state", "starts_at", "expires_at"])
+            leases = sorted(store.list_table("leases"), key=lambda r: str(r.get("address") or ""))
+            _print_table(leases, ["client_id", "address", "state", "starts_at", "expires_at"])
         elif command == "sessions":
-            _print_table(_rows(connection, "SELECT * FROM sessions ORDER BY started_at DESC"), ["session_id", "peer_id", "family", "endpoint", "state", "started_at", "ended_at"])
+            sessions = sorted(store.list_table("sessions"), key=lambda r: int(r.get("started_at") or 0), reverse=True)
+            _print_table(sessions, ["session_id", "peer_id", "family", "endpoint", "state", "started_at", "ended_at"])
     finally:
-        connection.close()
+        store.close()
 
 
 def _run_ping(config: LinuxConfig, peer_id: str) -> None:
@@ -235,20 +238,21 @@ def _automatic_device_name() -> str:
 def _resolve_peer(config: LinuxConfig, value: str, use_peer_id: bool) -> str:
     if use_peer_id:
         return value
-    connection = sqlite3.connect(f"file:{config.state_db}?mode=ro", uri=True)
+    store = StateStore(config.state_db, read_only=True)
     try:
-        rows = connection.execute(
-            "SELECT peer_id FROM peers WHERE display_name = ? OR "
-            "(COALESCE(display_name, '') = '' AND peer_id = ?)",
-            (value, value),
-        ).fetchall()
+        matches = [
+            str(row["peer_id"])
+            for row in store.list_table("peers")
+            if row.get("display_name") == value
+            or (not str(row.get("display_name") or "") and row.get("peer_id") == value)
+        ]
     finally:
-        connection.close()
-    if not rows:
+        store.close()
+    if not matches:
         raise SystemExit(f"Unknown device name: {value}. Use --peer-id to select by Peer ID.")
-    if len(rows) > 1:
+    if len(matches) > 1:
         raise SystemExit(f"Device name is ambiguous: {value}. Use --peer-id with the exact Peer ID.")
-    return str(rows[0][0])
+    return matches[0]
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -294,7 +298,7 @@ def main() -> None:
             _rename_device(config, _automatic_device_name() if args.automatic else args.target)
         else:
             run_command(config, args.command, args.use_peer_id)
-    except (OSError, ConfigurationError, sqlite3.Error) as exc:
+    except (OSError, ConfigurationError, ValueError) as exc:
         raise SystemExit(f"Cannot read TCPeer state: {exc}") from exc
 
 

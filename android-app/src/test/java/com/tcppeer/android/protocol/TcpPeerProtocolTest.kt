@@ -134,11 +134,11 @@ class TcpPeerProtocolTest {
     }
 
     @Test
-    fun routerSolicitationIsBinaryIpv6() {
-        val packet = AddressNegotiation.routerSolicitation()
-        assertEquals(6, (packet[0].toInt() ushr 4) and 0x0F)
-        assertEquals(58, packet[6].toInt())
-        assertEquals(133, packet[40].toInt() and 0xFF)
+    fun addrReqAndGetAddrAreTpcpControlFrames() {
+        val req = AddressNegotiation.encodeAddrReq("s24").toString(Charsets.US_ASCII)
+        val get = AddressNegotiation.encodeGetAddr("s24").toString(Charsets.US_ASCII)
+        assertTrue(req.startsWith("TPCP/2 ADDR-REQ\r\n"))
+        assertTrue(get.startsWith("TPCP/2 GET-ADDR\r\n"))
     }
 
     @Test

@@ -23,6 +23,9 @@ object AddressNegotiation {
     fun encodeAddrReq(peerId: String): ByteArray =
         ControlMessage("ADDR-REQ", mapOf("Peer-ID" to peerId)).encode()
 
+    fun encodeGetAddr(peerId: String): ByteArray =
+        ControlMessage("GET-ADDR", mapOf("Peer-ID" to peerId)).encode()
+
     fun parseAddrInfo(message: ControlMessage): PeerAddressAssignment {
         if (message.command != "ADDR-INFO") {
             throw ProtocolException("Expected ADDR-INFO, got ${message.command}")
@@ -96,11 +99,28 @@ object AddressNegotiation {
             ?.map { InetAddress.getByName(it) }
             ?: emptyList()
 
-    private fun networkPrefix6(address: Inet6Address, prefixLength: Int): Inet6Address {
+    fun networkPrefix6(address: Inet6Address, prefixLength: Int): Inet6Address {
         val bytes = address.address.copyOf()
         for (bit in prefixLength until 128) {
             bytes[bit / 8] = (bytes[bit / 8].toInt() and (1 shl (7 - (bit % 8))).inv()).toByte()
         }
         return InetAddress.getByAddress(bytes) as Inet6Address
+    }
+
+    fun mergeSecondaryAddresses(
+        primary: PeerAddressAssignment,
+        secondaries: Collection<PeerAddressAssignment>,
+    ): Pair<List<Pair<Inet4Address, Int>>, List<Pair<Inet6Address, Int>>> {
+        val v4 = mutableListOf(primary.ipv4 to primary.ipv4PrefixLength)
+        val v6 = mutableListOf(primary.ipv6 to primary.ipv6PrefixLength)
+        secondaries.forEach { sec ->
+            if (v4.none { it.first == sec.ipv4 && it.second == sec.ipv4PrefixLength }) {
+                v4.add(sec.ipv4 to sec.ipv4PrefixLength)
+            }
+            if (v6.none { it.first == sec.ipv6 && it.second == sec.ipv6PrefixLength }) {
+                v6.add(sec.ipv6 to sec.ipv6PrefixLength)
+            }
+        }
+        return v4 to v6
     }
 }

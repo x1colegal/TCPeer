@@ -16,7 +16,7 @@ from pathlib import Path
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tcppeer.address_negotiation import PeerAddressAssignment, encode_addr_req, parse_addr_info
+from tcppeer.address_negotiation import PeerAddressAssignment, encode_addr_req, encode_get_addr, parse_addr_info
 from tcppeer.config import ClientConfig, ConfigurationError
 from tcppeer.dns import discover_upstream_dns
 from tcppeer.exit_node import HostIpv6Isolation
@@ -94,6 +94,7 @@ class Client(Server):
         self._ipv6_port_pool: list[tuple[int, int]] = []
         self._registration_complete = asyncio.Event()
         self._current_assignment: PeerAddressAssignment | None = None
+        self._secondary_assignments: dict[str, PeerAddressAssignment] = {}
         self._pending_tpp_pings = {}
         self._active_server_ipv6 = ipaddress.IPv6Address("::")
         self._overlay_ipv4: ipaddress.IPv4Address | None = None
@@ -108,6 +109,9 @@ class Client(Server):
 
     def _registration_role(self) -> str:
         return "Client"
+
+    def _is_client_node(self) -> bool:
+        return True
 
     def _registration_overlays(self) -> tuple[str, str]:
         return str(self._overlay_ipv4 or ""), str(self._overlay_ipv6 or "")
@@ -208,8 +212,24 @@ class Client(Server):
             self._flush_byte_counters()
             self.store.close()
 
+    def _is_exit_node_peer(self, peer_id: str) -> bool:
+        return any(
+            row.get("peer_id") == peer_id and row.get("role") == "Exit-Node"
+            for row in self.store.list_table("peers")
+        )
+
     async def _before_direct_data(self, reader, writer, peer_id: str) -> None:
-        if peer_id != self.config.target_peer or self._configured.is_set():
+        if peer_id != self.config.target_peer:
+            if self._is_exit_node_peer(peer_id):
+                msg = (
+                    encode_get_addr(self.config.peer_id)
+                    if peer_id in self._secondary_assignments
+                    else encode_addr_req(self.config.peer_id)
+                )
+                writer.write(msg)
+                await writer.drain()
+            return
+        if self._configured.is_set():
             return
         writer.write(encode_addr_req(self.config.peer_id))
         await writer.drain()
@@ -228,24 +248,69 @@ class Client(Server):
             raise ProtocolError("address negotiation did not receive ADDR-INFO")
         await self._apply_address_assignment(assignment)
 
-    async def _handle_addr_info(self, control: ControlMessage) -> None:
+    async def _handle_addr_info(self, control: ControlMessage, peer_id: str | None = None) -> None:
         assignment = parse_addr_info(control)
+        if peer_id is not None and peer_id != self.config.target_peer:
+            if self._is_exit_node_peer(peer_id):
+                await self._apply_secondary_address_assignment(peer_id, assignment)
+            return
         if assignment != self._current_assignment:
             await self._apply_address_assignment(assignment)
+
+    async def _apply_secondary_address_assignment(
+        self, peer_id: str, assignment: PeerAddressAssignment,
+    ) -> None:
+        old = self._secondary_assignments.get(peer_id)
+        if assignment == old:
+            return
+        if old is not None:
+            if (old.ipv4 != assignment.ipv4 or old.ipv4_prefix != assignment.ipv4_prefix) and (
+                old.ipv4 != self._overlay_ipv4 or old.ipv4_prefix != self._overlay_ipv4_prefix
+            ):
+                self._remove_overlay_route(old.ipv4, old.ipv4_prefix)
+                self.tun.remove_address(str(old.ipv4), old.ipv4_prefix)
+            if (old.ipv6 != assignment.ipv6 or old.ipv6_prefix != assignment.ipv6_prefix) and (
+                old.ipv6 != self._overlay_ipv6 or old.ipv6_prefix != self._overlay_ipv6_prefix
+            ):
+                self._remove_overlay_route(old.ipv6, old.ipv6_prefix)
+                self.tun.remove_address(str(old.ipv6), old.ipv6_prefix)
+        self._secondary_assignments[peer_id] = assignment
+        self.tun.configure(str(assignment.ipv4), assignment.ipv4_prefix, str(assignment.ipv6), assignment.ipv6_prefix)
+        LOG.info(
+            "Configured secondary PeerNet addresses from Exit Node %s: IPv4=%s/%s IPv6=%s/%s",
+            peer_id,
+            assignment.ipv4,
+            assignment.ipv4_prefix,
+            assignment.ipv6,
+            assignment.ipv6_prefix,
+        )
 
     async def _address_refresh_loop(self) -> None:
         while True:
             await asyncio.sleep(30)
             if not self._configured.is_set():
                 continue
-            writer = self.direct_writers.get(self.config.target_peer)
-            if writer is None or writer.is_closing():
-                continue
-            try:
-                writer.write(encode_addr_req(self.config.peer_id))
-                await writer.drain()
-            except (ConnectionError, OSError):
-                LOG.debug("Failed to send 30s ADDR-REQ to %s", self.config.target_peer, exc_info=True)
+            for peer_id in (
+                self.config.target_peer,
+                *(
+                    row["peer_id"]
+                    for row in self.store.list_table("peers")
+                    if row.get("peer_id") != self.config.target_peer and row.get("role") == "Exit-Node"
+                ),
+            ):
+                writer = self.direct_writers.get(peer_id)
+                if writer is None or writer.is_closing():
+                    continue
+                try:
+                    msg = (
+                        encode_addr_req(self.config.peer_id)
+                        if peer_id != self.config.target_peer and peer_id not in self._secondary_assignments
+                        else encode_get_addr(self.config.peer_id)
+                    )
+                    writer.write(msg)
+                    await writer.drain()
+                except (ConnectionError, OSError):
+                    LOG.debug("Failed to send 30s GET-ADDR to %s", peer_id, exc_info=True)
 
     async def _apply_address_assignment(self, assignment: PeerAddressAssignment) -> None:
         old_ipv4 = self._overlay_ipv4
@@ -300,6 +365,37 @@ class Client(Server):
                 LOG.info("Requested a fresh direct connection to primary peer %s", peer_id)
             except (ConnectionError, OSError) as exc:
                 LOG.warning("Could not request immediate reconnect to primary peer %s: %s", peer_id, exc)
+
+    def _index_peer_overlays(
+        self, peer_id: str, overlay_ipv4: str | None, overlay_ipv6: str | None,
+    ) -> None:
+        super()._index_peer_overlays(peer_id, overlay_ipv4, overlay_ipv6)
+        if not self._configured.is_set() or self._current_assignment is None:
+            return
+        if overlay_ipv4 and overlay_ipv4 != "-":
+            try:
+                v4 = ipaddress.IPv4Address(overlay_ipv4)
+                net4 = ipaddress.IPv4Network(
+                    f"{self._current_assignment.ipv4}/{self._current_assignment.ipv4_prefix}",
+                    strict=False,
+                )
+                if v4 not in net4:
+                    subprocess.run(
+                        ("ip", "-4", "route", "replace", f"{v4}/32", "dev", self.tun.name),
+                        capture_output=True, text=True,
+                    )
+            except ValueError:
+                pass
+        if overlay_ipv6 and overlay_ipv6 != "-":
+            try:
+                v6 = ipaddress.IPv6Address(overlay_ipv6)
+                if v6 not in self._current_assignment.ipv6_network:
+                    subprocess.run(
+                        ("ip", "-6", "route", "replace", f"{v6}/128", "dev", self.tun.name),
+                        capture_output=True, text=True,
+                    )
+            except ValueError:
+                pass
 
     def _remove_overlay_route(
         self,

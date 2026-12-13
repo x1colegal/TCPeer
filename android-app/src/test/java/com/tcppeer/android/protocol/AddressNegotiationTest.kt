@@ -1,49 +1,89 @@
 package com.tcppeer.android.protocol
 
+import java.net.Inet6Address
 import java.net.InetAddress
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AddressNegotiationTest {
     @Test
-    fun parsesUnsignedIcmpv6RouterAdvertisementType() {
-        val prefix = InetAddress.getByName("fdfe:cafe:cafe::").address
-        val packet = ByteBuffer.allocate(88).order(ByteOrder.BIG_ENDIAN).apply {
-            putInt(6 shl 28)
-            putShort(48)
-            put(58)
-            put(255.toByte())
-            put(InetAddress.getByName("fdfe:cafe:cafe::1").address)
-            put(InetAddress.getByName("ff02::1").address)
-            put(134.toByte())
-            put(0)
-            putShort(0)
-            put(64)
-            put(0)
-            putShort(1800)
-            putInt(0)
-            putInt(0)
-            put(3)
-            put(4)
-            put(64)
-            put(0xC0.toByte())
-            putInt(86400)
-            putInt(3600)
-            putInt(0)
-            put(prefix)
-        }.array()
+    fun parsesTpcpAddrInfoAndDetectsOutOfSubnetIpv6() {
+        val msg = ControlMessage(
+            "ADDR-INFO",
+            mapOf(
+                "IPv4" to "10.50.0.42/24",
+                "IPv4-Gateway" to "10.50.0.1",
+                "IPv6" to "2001:f00d:beef:7f00:1234:5678:9abc:def0/64",
+                "IPv6-Gateway" to "2001:f00d:beef:7f00::1",
+                "IPv6-Prefix" to "2001:f00d:beef:7f00::/64",
+                "DNS-IPv4" to "1.1.1.1",
+                "DNS-IPv6" to "2606:4700:4700::1111",
+                "Default-Route" to "yes",
+            ),
+        )
 
-        val configuration = AddressNegotiation.parseRouterAdvertisement(packet, 0x0102030405060708L)
-        assertNotNull(configuration)
-        configuration!!
-        assertEquals("fdfe:cafe:cafe:0:102:304:506:708", configuration.address.hostAddress)
-        assertEquals(64, configuration.prefixLength)
-        assertTrue(AddressNegotiation.isRouterAdvertisement(packet))
-        assertFalse(AddressNegotiation.isRouterAdvertisement(AddressNegotiation.routerSolicitation()))
+        val assignment = AddressNegotiation.parseAddrInfo(msg)
+        assertEquals("10.50.0.42", assignment.ipv4.hostAddress)
+        assertEquals(24, assignment.ipv4PrefixLength)
+        assertEquals("2001:f00d:beef:7f00:1234:5678:9abc:def0", assignment.ipv6.hostAddress)
+        assertEquals(64, assignment.ipv6PrefixLength)
+        assertTrue(assignment.defaultRoute)
+
+        val inSubnet = InetAddress.getByName("2001:f00d:beef:7f00::99") as Inet6Address
+        val outOfSubnet = InetAddress.getByName("2001:db8:2::2") as Inet6Address
+        assertEquals(assignment.ipv6Prefix, AddressNegotiation.networkPrefix6(inSubnet, 64))
+        assertNotEquals(assignment.ipv6Prefix, AddressNegotiation.networkPrefix6(outOfSubnet, 64))
+    }
+
+    @Test
+    fun encodesAddrReqAndGetAddrFrames() {
+        val req = AddressNegotiation.encodeAddrReq("phone-1").toString(Charsets.US_ASCII)
+        val refresh = AddressNegotiation.encodeGetAddr("phone-1").toString(Charsets.US_ASCII)
+        assertTrue(req.startsWith("TPCP/2 ADDR-REQ\r\n"))
+        assertTrue(req.contains("Peer-ID: phone-1\r\n"))
+        assertTrue(refresh.startsWith("TPCP/2 GET-ADDR\r\n"))
+        assertFalse(req == refresh)
+    }
+
+    @Test
+    fun mergesSecondaryExitNodeAddressesWithoutDeletingOrDuplicatingPrimary() {
+        val primary = AddressNegotiation.parseAddrInfo(
+            ControlMessage(
+                "ADDR-INFO",
+                mapOf(
+                    "IPv4" to "10.50.0.10/24",
+                    "IPv4-Gateway" to "10.50.0.1",
+                    "IPv6" to "2001:f00d:beef:7f00::10/64",
+                    "IPv6-Gateway" to "2001:f00d:beef:7f00::1",
+                    "Default-Route" to "yes",
+                ),
+            ),
+        )
+        val secondary = AddressNegotiation.parseAddrInfo(
+            ControlMessage(
+                "ADDR-INFO",
+                mapOf(
+                    "IPv4" to "10.60.0.22/24",
+                    "IPv4-Gateway" to "10.60.0.1",
+                    "IPv6" to "2001:db8:2::22/64",
+                    "IPv6-Gateway" to "2001:db8:2::1",
+                    "Default-Route" to "yes",
+                ),
+            ),
+        )
+
+        val (v4List, v6List) = AddressNegotiation.mergeSecondaryAddresses(
+            primary,
+            listOf(secondary, primary),
+        )
+        assertEquals(2, v4List.size)
+        assertEquals("10.50.0.10", v4List[0].first.hostAddress)
+        assertEquals("10.60.0.22", v4List[1].first.hostAddress)
+        assertEquals(2, v6List.size)
+        assertEquals(InetAddress.getByName("2001:f00d:beef:7f00::10"), v6List[0].first)
+        assertEquals(InetAddress.getByName("2001:db8:2::22"), v6List[1].first)
     }
 }

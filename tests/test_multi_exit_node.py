@@ -1,0 +1,245 @@
+import asyncio
+import ipaddress
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from tcppeer.address_negotiation import PeerAddressAssignment, encode_addr_info
+from tcppeer.client import Client
+from tcppeer.protocol import parse_control
+from tcppeer.server import Server
+
+
+class MultiExitNodeTpcpTests(unittest.TestCase):
+    def _make_server(self, peer_id: str):
+        server = object.__new__(Server)
+        server.config = SimpleNamespace(
+            peer_id=peer_id,
+            ipv4_subnet=ipaddress.IPv4Network("10.50.0.0/24"),
+            exit_node_enabled=True,
+        )
+        server.dns = ()
+        server._active_server_ipv4 = ipaddress.IPv4Address("10.50.0.1")
+        server._active_server_ipv6 = ipaddress.IPv6Address("2001:f00d:beef:7f00::1")
+        server._active_ipv6_prefix = ipaddress.IPv6Network("2001:f00d:beef:7f00::/64")
+        server._assigned_peer_ipv4 = {}
+        server._assigned_peer_iid6 = {}
+        server._primary_exit_peer_id = None
+        server._secondary_exit_assigned = False
+        server._secondary_exit_assignment = None
+        server.direct_writers = {}
+        server.tun = SimpleNamespace(configure=MagicMock(), remove_address=MagicMock())
+        server._coordinator_writer = None
+        server._configure_tunnel = MagicMock()
+        server.exit_node = SimpleNamespace(ipv6_overlay_address=None, apply=MagicMock())
+        server._announce_overlay_update = AsyncMock()
+        server._broadcast_addr_info = AsyncMock()
+        return server
+
+    def _fake_writer(self):
+        written = bytearray()
+        writer = SimpleNamespace(
+            write=lambda data: written.extend(data),
+            drain=AsyncMock(),
+            is_closing=lambda: False,
+        )
+        return writer, written
+
+    def test_secondary_exit_node_sends_addr_req_then_applies_addr_info(self) -> None:
+        server = self._make_server("exit-b")
+        writer, written = self._fake_writer()
+        server.direct_writers["exit-a"] = writer
+
+        asyncio.run(server._resolve_exit_node_ip_conflict("exit-a", "10.50.0.1", "2001:f00d:beef:7f00::1"))
+        self.assertEqual(server._primary_exit_peer_id, "exit-a")
+        self.assertIn(b"TPCP/2 ADDR-REQ\r\n", bytes(written))
+
+        assignment = PeerAddressAssignment(
+            ipv4=ipaddress.IPv4Address("10.50.0.77"),
+            ipv4_prefix=24,
+            ipv4_gateway=ipaddress.IPv4Address("10.50.0.1"),
+            ipv6=ipaddress.IPv6Address("2001:f00d:beef:7f00:1111:2222:3333:4444"),
+            ipv6_prefix=64,
+            ipv6_gateway=ipaddress.IPv6Address("2001:f00d:beef:7f00::1"),
+            ipv6_network=ipaddress.IPv6Network("2001:f00d:beef:7f00::/64"),
+            dns_ipv4=(),
+            dns_ipv6=(),
+            default_route=True,
+        )
+        ctrl = parse_control(encode_addr_info(assignment))
+        asyncio.run(server._handle_addr_info(ctrl, peer_id="other-exit"))
+        self.assertFalse(server._secondary_exit_assigned)
+
+        asyncio.run(server._handle_addr_info(ctrl, peer_id="exit-a"))
+
+        self.assertTrue(server._secondary_exit_assigned)
+        self.assertEqual(str(server._active_server_ipv4), "10.50.0.1")
+        self.assertEqual(str(server._active_server_ipv6), "2001:f00d:beef:7f00::1")
+        server.tun.remove_address.assert_not_called()
+        server.tun.configure.assert_called_once_with(
+            "10.50.0.77",
+            24,
+            "2001:f00d:beef:7f00:1111:2222:3333:4444",
+            64,
+        )
+
+        written.clear()
+        asyncio.run(server._before_direct_data(None, writer, "exit-a"))
+        self.assertIn(b"TPCP/2 GET-ADDR\r\n", bytes(written))
+
+    def test_primary_exit_node_ignores_secondary(self) -> None:
+        server = self._make_server("exit-a")
+        asyncio.run(server._resolve_exit_node_ip_conflict("exit-b", "10.50.0.1", "2001:f00d:beef:7f00::1"))
+
+        self.assertIsNone(server._primary_exit_peer_id)
+        self.assertEqual(str(server._active_server_ipv4), "10.50.0.1")
+        server._configure_tunnel.assert_not_called()
+
+
+class ClientHostRouteTests(unittest.TestCase):
+    def _make_client(self):
+        client = object.__new__(Client)
+        client._configured = asyncio.Event()
+        client._configured.set()
+        client._current_assignment = SimpleNamespace(
+            ipv4=ipaddress.IPv4Address("10.50.0.10"),
+            ipv4_prefix=24,
+            ipv6_network=ipaddress.IPv6Network("2001:f00d:beef:7f00::/64"),
+        )
+        client.tun = SimpleNamespace(name="tcppeer-tun0")
+        client.ip_to_peer = {}
+        client.peer_overlays = {}
+        return client
+
+    def test_adds_host_routes_for_out_of_subnet_peer(self) -> None:
+        client = self._make_client()
+        with patch("tcppeer.client.subprocess.run") as mock_run:
+            client._index_peer_overlays("exit-2", "10.60.0.2", "2001:db8:2::2")
+
+        calls = [call.args[0] for call in mock_run.call_args_list]
+        self.assertIn(("ip", "-4", "route", "replace", "10.60.0.2/32", "dev", "tcppeer-tun0"), calls)
+        self.assertIn(("ip", "-6", "route", "replace", "2001:db8:2::2/128", "dev", "tcppeer-tun0"), calls)
+
+    def test_skips_host_routes_for_in_subnet_or_offline_peer(self) -> None:
+        client = self._make_client()
+        with patch("tcppeer.client.subprocess.run") as mock_run:
+            client._index_peer_overlays("peer-in", "10.50.0.25", "2001:f00d:beef:7f00::25")
+            client._index_peer_overlays("peer-off", "-", "-")
+
+        mock_run.assert_not_called()
+
+
+class ClientSecondaryExitNodeTpcpTests(unittest.TestCase):
+    def _make_client(self):
+        client = object.__new__(Client)
+        client.config = SimpleNamespace(peer_id="linux-client", target_peer="exit-1")
+        client._configured = asyncio.Event()
+        client._configured.set()
+        client._overlay_ipv4 = ipaddress.IPv4Address("10.50.0.10")
+        client._overlay_ipv6 = ipaddress.IPv6Address("2001:f00d:beef:7f00::10")
+        client._overlay_ipv4_prefix = 24
+        client._overlay_ipv6_prefix = 64
+        client._current_assignment = PeerAddressAssignment(
+            ipv4=client._overlay_ipv4,
+            ipv4_prefix=24,
+            ipv4_gateway=ipaddress.IPv4Address("10.50.0.1"),
+            ipv6=client._overlay_ipv6,
+            ipv6_prefix=64,
+            ipv6_gateway=ipaddress.IPv6Address("2001:f00d:beef:7f00::1"),
+            ipv6_network=ipaddress.IPv6Network("2001:f00d:beef:7f00::/64"),
+            dns_ipv4=(),
+            dns_ipv6=(),
+            default_route=True,
+        )
+        client._secondary_assignments = {}
+        client.tun = SimpleNamespace(configure=MagicMock(), remove_address=MagicMock())
+        client._remove_overlay_route = MagicMock()
+        client.store = SimpleNamespace(
+            list_table=lambda name: [
+                {"peer_id": "exit-1", "role": "Exit-Node"},
+                {"peer_id": "exit-2", "role": "Exit-Node"},
+                {"peer_id": "phone-peer", "role": "Client"},
+            ] if name == "peers" else []
+        )
+        return client
+
+    def test_client_requests_and_applies_secondary_exit_node_without_losing_primary(self) -> None:
+        client = self._make_client()
+        written = bytearray()
+        writer = SimpleNamespace(write=lambda d: written.extend(d), drain=AsyncMock())
+
+        asyncio.run(client._before_direct_data(None, writer, "exit-2"))
+        self.assertIn(b"TPCP/2 ADDR-REQ\r\n", bytes(written))
+
+        sec_v1 = PeerAddressAssignment(
+            ipv4=ipaddress.IPv4Address("10.60.0.22"),
+            ipv4_prefix=24,
+            ipv4_gateway=ipaddress.IPv4Address("10.60.0.1"),
+            ipv6=ipaddress.IPv6Address("2001:db8:2::22"),
+            ipv6_prefix=64,
+            ipv6_gateway=ipaddress.IPv6Address("2001:db8:2::1"),
+            ipv6_network=ipaddress.IPv6Network("2001:db8:2::/64"),
+            dns_ipv4=(),
+            dns_ipv6=(),
+            default_route=True,
+        )
+        asyncio.run(client._handle_addr_info(parse_control(encode_addr_info(sec_v1)), peer_id="exit-2"))
+
+        self.assertEqual(str(client._overlay_ipv4), "10.50.0.10")
+        self.assertEqual(str(client._overlay_ipv6), "2001:f00d:beef:7f00::10")
+        client.tun.remove_address.assert_not_called()
+        client.tun.configure.assert_called_with("10.60.0.22", 24, "2001:db8:2::22", 64)
+
+        sec_v2 = PeerAddressAssignment(
+            ipv4=ipaddress.IPv4Address("10.60.0.22"),
+            ipv4_prefix=24,
+            ipv4_gateway=ipaddress.IPv4Address("10.60.0.1"),
+            ipv6=ipaddress.IPv6Address("2001:db8:99::22"),
+            ipv6_prefix=64,
+            ipv6_gateway=ipaddress.IPv6Address("2001:db8:99::1"),
+            ipv6_network=ipaddress.IPv6Network("2001:db8:99::/64"),
+            dns_ipv4=(),
+            dns_ipv6=(),
+            default_route=True,
+        )
+        asyncio.run(client._handle_addr_info(parse_control(encode_addr_info(sec_v2)), peer_id="exit-2"))
+        client.tun.remove_address.assert_called_once_with("2001:db8:2::22", 64)
+        client.tun.configure.assert_called_with("10.60.0.22", 24, "2001:db8:99::22", 64)
+
+        client.tun.configure.reset_mock()
+        asyncio.run(client._handle_addr_info(parse_control(encode_addr_info(sec_v2)), peer_id="phone-peer"))
+        client.tun.configure.assert_not_called()
+
+
+class OfflinePdRefreshTests(unittest.TestCase):
+    def test_broadcast_addr_info_updates_offline_peers_in_addresses_store(self) -> None:
+        server = object.__new__(Server)
+        server.config = SimpleNamespace(
+            peer_id="exit-a",
+            ipv4_subnet=ipaddress.IPv4Network("10.50.0.0/24"),
+            exit_node_enabled=False,
+        )
+        server.dns = ()
+        server._active_server_ipv4 = ipaddress.IPv4Address("10.50.0.1")
+        server._active_server_ipv6 = ipaddress.IPv6Address("2001:f00d:beef:8800::1")
+        server._active_ipv6_prefix = ipaddress.IPv6Network("2001:f00d:beef:8800::/64")
+        server._assigned_peer_ipv4 = {"offline-phone": ipaddress.IPv4Address("10.50.0.42")}
+        server._assigned_peer_iid6 = {"offline-phone": 0x123456789ABCDEF0}
+        server.direct_writers = {}
+        saved = {}
+        server.store = SimpleNamespace(
+            set_peer_address=lambda peer_id, v4, v6: saved.__setitem__(peer_id, (v4, v6)),
+        )
+        server._load_overlay_peer_index = MagicMock()
+
+        asyncio.run(server._broadcast_addr_info())
+
+        self.assertEqual(
+            saved["offline-phone"],
+            ("10.50.0.42", "2001:f00d:beef:8800:1234:5678:9abc:def0"),
+        )
+        server._load_overlay_peer_index.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -482,8 +482,11 @@ class Coordinator:
                     writer.write(("DEVICE\t" + "\t".join((
                         known.network, known.peer_id, known.display_name or known.peer_id,
                         "online" if known.online else "offline",
-                        known.role, known.platform, known.ipv4 or "-",
-                        known.ipv6 or "-", known.overlay_ipv4 or "-", known.overlay_ipv6 or "-",
+                        known.role, known.platform,
+                        (known.ipv4 or "-") if known.online else "-",
+                        (known.ipv6 or "-") if known.online else "-",
+                        (known.overlay_ipv4 or "-") if known.online else "-",
+                        (known.overlay_ipv6 or "-") if known.online else "-",
                         str(known.last_seen),
                     )) + "\n").encode("ascii"))
                 writer.write(b"OK\n")
