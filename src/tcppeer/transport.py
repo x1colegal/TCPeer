@@ -17,6 +17,7 @@ class DirectConnectionError(ConnectionError):
     """Raised when the mandatory direct connection cannot be established."""
 
 
+DIRECT_STREAM_BUFFER_LIMIT = 4 * 1024 * 1024
 LOG = logging.getLogger("tcppeer.transport")
 
 
@@ -233,7 +234,10 @@ class DirectConnector:
                     sock.getpeername(),
                 )
 
-                reader, writer = await asyncio.open_connection(sock=sock)
+                reader, writer = await asyncio.open_connection(
+                    sock=sock,
+                    limit=DIRECT_STREAM_BUFFER_LIMIT,
+                )
                 # asyncio enables TCP_NODELAY for TCP transports by default.
                 # TCPeer intentionally leaves Nagle enabled so adjacent raw-IP
                 # writes can be coalesced by the kernel.

@@ -47,6 +47,7 @@ from tcppeer.transport import (
     Endpoint,
     choose_family,
     is_usable_ipv6,
+    DIRECT_STREAM_BUFFER_LIMIT,
     resolve_tcp_endpoints,
     set_ipv6_prefer_public,
 )
@@ -467,6 +468,7 @@ class Server:
                 listener = await asyncio.start_server(
                     self._accept_direct, address, port,
                     family=family, reuse_port=True,
+                    limit=DIRECT_STREAM_BUFFER_LIMIT,
                 )
                 self._listeners.append(listener)
                 if port == self._direct_port_for(family):
