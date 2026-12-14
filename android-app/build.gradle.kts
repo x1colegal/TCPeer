@@ -15,8 +15,8 @@ android {
         applicationId = "com.tcppeer.android"
         minSdk = 23
         targetSdk = 36
-        versionCode = 130
-        versionName = "1.0-beta.127"
+        versionCode = 131
+        versionName = "1.0-beta.128"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

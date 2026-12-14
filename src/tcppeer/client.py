@@ -441,6 +441,13 @@ class Client(Server):
                 subprocess.run(("resolvectl", "domain", self.tun.name, "~."), check=False, capture_output=True, text=True)
             except OSError:
                 LOG.warning("resolvectl is unavailable; received DNS servers were not installed")
+        elif not effective_exit:
+            subprocess.run(("ip", "route", "del", "default", "dev", self.tun.name), check=False, capture_output=True, text=True)
+            subprocess.run(("ip", "-6", "route", "del", "default", "dev", self.tun.name), check=False, capture_output=True, text=True)
+            try:
+                subprocess.run(("resolvectl", "revert", self.tun.name), check=False, capture_output=True, text=True)
+            except OSError:
+                pass
 
     @staticmethod
     def _read_default_route(family: socket.AddressFamily) -> tuple[str | None, str] | None:

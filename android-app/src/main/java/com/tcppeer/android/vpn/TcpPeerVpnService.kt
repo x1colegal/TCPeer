@@ -2367,12 +2367,20 @@ class TcpPeerVpnService : VpnService() {
         if (message.command != "ADDR-INFO" || !isSecondaryExitNode(peerId)) return
         val updated = AddressNegotiation.parseAddrInfo(message)
         if (secondaryAddressAssignments[peerId] == updated) return
-        secondaryAddressAssignments[peerId] = updated
         val config = activeVpnConfig ?: return
         val primary = currentAddressAssignment ?: return
         val tunSink = activeTunPacketSink ?: return
         val tunInputRef = activeTunInputRef ?: return
-        val newDescriptor = establishTunnel(config, primary) ?: return
+        val previous = secondaryAddressAssignments.put(peerId, updated)
+        val newDescriptor = establishTunnel(config, primary)
+        if (newDescriptor == null) {
+            if (previous != null) {
+                secondaryAddressAssignments[peerId] = previous
+            } else {
+                secondaryAddressAssignments.remove(peerId, updated)
+            }
+            return
+        }
         val newStreams = publishTunnel(activeTunnelGeneration, newDescriptor)
         tunSink.output = newStreams.output
         tunInputRef.set(newStreams.input)

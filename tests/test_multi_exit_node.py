@@ -219,6 +219,22 @@ class ClientSecondaryExitNodeTpcpTests(unittest.TestCase):
         asyncio.run(client._handle_addr_info(parse_control(encode_addr_info(sec_v2)), peer_id="phone-peer"))
         client.tun.configure.assert_not_called()
 
+    def test_configure_routes_deletes_default_routes_when_exit_node_disabled(self) -> None:
+        client = self._make_client()
+        client.tun = SimpleNamespace(name="tcppeer0")
+        with patch("tcppeer.client.subprocess.run") as mock_run:
+            client._configure_routes(
+                ipaddress.IPv4Address("10.50.0.1"),
+                ipaddress.IPv6Network("2001:f00d:beef:7f00::/64"),
+                ("1.1.1.1",),
+                use_exit_node=False,
+            )
+
+        calls = [call.args[0] for call in mock_run.call_args_list]
+        self.assertIn(("ip", "route", "del", "default", "dev", "tcppeer0"), calls)
+        self.assertIn(("ip", "-6", "route", "del", "default", "dev", "tcppeer0"), calls)
+        self.assertIn(("resolvectl", "revert", "tcppeer0"), calls)
+
 
 class OfflinePdRefreshTests(unittest.TestCase):
     def test_broadcast_addr_info_updates_offline_peers_in_addresses_store(self) -> None:

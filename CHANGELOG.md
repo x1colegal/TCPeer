@@ -2,6 +2,12 @@
 
 All notable changes to TCPeer are documented in this file.
 
+## [1.0-beta.128] - 2026-12-14
+
+### Fixed
+- Avoid caching `secondaryAddressAssignments` in `TcpPeerVpnService.handleSecondaryAddrControl()` before preconditions and `establishTunnel()` succeed (rolling back on failure so periodic `GET-ADDR` retries TUN reconfiguration).
+- Remove stale IPv4/IPv6 default routes and revert `resolvectl` DNS on the Linux client when receiving `Default-Route: no` (`client.py`).
+
 ## [1.0-beta.127] - 2026-12-13
 
 ### Changed
