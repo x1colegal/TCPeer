@@ -17,7 +17,7 @@ COMMANDS = frozenset(
     {
         "AUTH", "AUTH-CHALLENGE", "AUTH-PROOF", "AUTH-OK", "AUTH-ERROR", "REGISTER", "PEER-INFO",
         "ENDPOINT-INFO", "ENDPOINT-QUERY", "PUNCH-READY", "PUNCH-GO", "PUNCH-SUCCESS", "PING", "PONG",
-        "KEEPALIVE", "TPP-PING", "TPP-PONG", "IS-TCP-ALIVE?", "TCP-IS-ALIVE!", "ADDR-REQ", "GET-ADDR", "ADDR-INFO", "ERROR", "DISCONNECT",
+        "KEEPALIVE", "TPP-PING", "TPP-PONG", "IS-TCP-ALIVE?", "TCP-IS-ALIVE!", "REQ-ADDR", "GET-ADDR", "ADDR-INFO", "ERROR", "DISCONNECT",
     }
 )
 
@@ -785,7 +785,7 @@ async def read_data(
                 if activity is not None:
                     activity()
                 continue
-            if control.command in {"ADDR-REQ", "GET-ADDR", "ADDR-INFO"}:
+            if control.command in {"REQ-ADDR", "GET-ADDR", "ADDR-INFO"}:
                 if addr_control is not None:
                     result = addr_control(control)
                     if hasattr(result, "__await__"):

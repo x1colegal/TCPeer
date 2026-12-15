@@ -4,9 +4,28 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from tcppeer.address_negotiation import PeerAddressAssignment, encode_addr_info
+from tcppeer.address_negotiation import (
+    PeerAddressAssignment,
+    encode_addr_info,
+    encode_addr_req,
+)
 from tcppeer.client import Client
+from tcppeer.config import apply_toml_settings
+from tcppeer.coordinator import Coordinator
+from tcppeer.packet import (
+    IPPROTO_ICMP,
+    IPPROTO_ICMPV6,
+    IPPROTO_TCP,
+    IPPROTO_UDP,
+    PdMulticastDeduper,
+    decrement_ttl_or_hop_limit,
+    is_allpeers_packet,
+    is_pd_multicast_ipv6,
+    rewrite_ipv4_destination,
+    rewrite_ipv6_destination,
+)
 from tcppeer.protocol import parse_control
+from tcppeer.ra import internet_checksum
 from tcppeer.server import Server
 
 
@@ -52,7 +71,7 @@ class MultiExitNodeTpcpTests(unittest.TestCase):
 
         asyncio.run(server._resolve_exit_node_ip_conflict("exit-a", "10.50.0.1", "2001:f00d:beef:7f00::1"))
         self.assertEqual(server._primary_exit_peer_id, "exit-a")
-        self.assertIn(b"TPCP/2 ADDR-REQ\r\n", bytes(written))
+        self.assertIn(b"TPCP/2 REQ-ADDR\r\n", bytes(written))
 
         assignment = PeerAddressAssignment(
             ipv4=ipaddress.IPv4Address("10.50.0.77"),
@@ -178,7 +197,7 @@ class ClientSecondaryExitNodeTpcpTests(unittest.TestCase):
         writer = SimpleNamespace(write=lambda d: written.extend(d), drain=AsyncMock())
 
         asyncio.run(client._before_direct_data(None, writer, "exit-2"))
-        self.assertIn(b"TPCP/2 ADDR-REQ\r\n", bytes(written))
+        self.assertIn(b"TPCP/2 REQ-ADDR\r\n", bytes(written))
 
         sec_v1 = PeerAddressAssignment(
             ipv4=ipaddress.IPv4Address("10.60.0.22"),
@@ -264,6 +283,151 @@ class OfflinePdRefreshTests(unittest.TestCase):
             ("10.50.0.42", "2001:f00d:beef:8800:1234:5678:9abc:def0"),
         )
         server._load_overlay_peer_index.assert_called_once()
+
+
+class PdMulticastTests(unittest.TestCase):
+    @staticmethod
+    def _build_ipv6_packet(src: str, dst: str, proto: int, payload: bytes, hop_limit: int = 64) -> bytearray:
+        src_b = ipaddress.IPv6Address(src).packed
+        dst_b = ipaddress.IPv6Address(dst).packed
+        header = bytearray(40)
+        header[0] = 0x60
+        header[4:6] = len(payload).to_bytes(2, "big")
+        header[6] = proto
+        header[7] = hop_limit
+        header[8:24] = src_b
+        header[24:40] = dst_b
+        return header + bytearray(payload)
+
+    def test_detects_udp_and_icmpv6_and_rewrites_checksum_accurately(self) -> None:
+        mcast = "2001:f00d:beef:7f00:616c:6c70:6565:7273"
+        src = "2001:f00d:beef:7f00::10"
+        local_gua = ipaddress.IPv6Address("2001:f00d:beef:7f00::42")
+
+        # ICMPv6 Echo Request (type=128, code=0, cksum=0, id=1, seq=1, data=b"hi")
+        icmp = bytearray(b"\x80\x00\x00\x00\x00\x01\x00\x01hi")
+        pseudo = (
+            ipaddress.IPv6Address(src).packed
+            + ipaddress.IPv6Address(mcast).packed
+            + len(icmp).to_bytes(4, "big")
+            + b"\x00\x00\x00"
+            + bytes([IPPROTO_ICMPV6])
+        )
+        cksum = internet_checksum(pseudo + bytes(icmp))
+        icmp[2:4] = cksum.to_bytes(2, "big")
+        pkt = bytes(self._build_ipv6_packet(src, mcast, IPPROTO_ICMPV6, bytes(icmp)))
+
+        self.assertTrue(is_pd_multicast_ipv6(pkt))
+        self.assertTrue(is_allpeers_packet(pkt))
+        self.assertFalse(is_pd_multicast_ipv6(bytes(self._build_ipv6_packet(src, mcast, IPPROTO_TCP, b"\x00" * 20))))
+
+        rewritten = rewrite_ipv6_destination(pkt, local_gua)
+        self.assertEqual(ipaddress.IPv6Address(rewritten[24:40]), local_gua)
+        # Verify checksum matches a fresh full pseudo-header calculation
+        verify_pseudo = (
+            ipaddress.IPv6Address(src).packed
+            + local_gua.packed
+            + len(icmp).to_bytes(4, "big")
+            + b"\x00\x00\x00"
+            + bytes([IPPROTO_ICMPV6])
+        )
+        self.assertEqual(internet_checksum(verify_pseudo + rewritten[40:]), 0)
+
+        fwd = decrement_ttl_or_hop_limit(pkt)
+        self.assertIsNotNone(fwd)
+        self.assertEqual(fwd[7], 63)
+        self.assertIsNone(decrement_ttl_or_hop_limit(bytes(self._build_ipv6_packet(src, mcast, IPPROTO_UDP, b"\x00" * 8, hop_limit=1))))
+
+    def test_ipv4_allpeers_dot_255_rewrites_checksum_and_ttl(self) -> None:
+        src4 = ipaddress.IPv4Address("10.50.0.10").packed
+        dst4 = ipaddress.IPv4Address("10.50.0.255").packed
+        local4 = ipaddress.IPv4Address("10.50.0.42")
+        icmp4 = bytearray(b"\x08\x00\x00\x00\x00\x01\x00\x01hi")
+        icmp4[2:4] = internet_checksum(bytes(icmp4)).to_bytes(2, "big")
+        hdr4 = bytearray(b"\x45\x00" + (20 + len(icmp4)).to_bytes(2, "big") + b"\x00\x01\x00\x00\x40" + bytes([IPPROTO_ICMP]) + b"\x00\x00" + src4 + dst4)
+        hdr4[10:12] = internet_checksum(bytes(hdr4)).to_bytes(2, "big")
+        pkt4 = bytes(hdr4 + icmp4)
+
+        self.assertTrue(is_allpeers_packet(pkt4))
+        rewritten4 = rewrite_ipv4_destination(pkt4, local4)
+        self.assertEqual(ipaddress.IPv4Address(rewritten4[16:20]), local4)
+        self.assertEqual(internet_checksum(rewritten4[:20]), 0)
+
+        fwd4 = decrement_ttl_or_hop_limit(pkt4)
+        self.assertIsNotNone(fwd4)
+        self.assertEqual(fwd4[8], 63)
+        self.assertEqual(internet_checksum(fwd4[:20]), 0)
+
+    def test_server_delivers_locally_and_forwards_to_other_peers_once(self) -> None:
+        server = object.__new__(Server)
+        server._active_server_ipv4 = ipaddress.IPv4Address("10.50.0.1")
+        server._active_server_ipv6 = ipaddress.IPv6Address("2001:f00d:beef:7f00::1")
+        server._secondary_exit_assignment = None
+        server._multicast_dedup = PdMulticastDeduper()
+        server.direct_writers = {"peer-a": object(), "peer-b": object()}
+        tun_writes = []
+        server._write_tun = AsyncMock(side_effect=lambda pkt, pid: tun_writes.append((pkt, pid)))
+        queued = []
+        server._queue_peer_data = lambda pid, writer, pkt: queued.append((pid, pkt))
+
+        pkt = bytes(self._build_ipv6_packet(
+            "2001:f00d:beef:7f00::10",
+            "2001:f00d:beef:7f00:616c:6c70:6565:7273",
+            IPPROTO_UDP,
+            b"\x04\xd2\x04\xd2\x00\x0c\x12\x34ping",
+        ))
+        asyncio.run(server._handle_peer_packet(pkt, server.direct_writers["peer-a"], "peer-a"))
+        # Duplicate delivery is ignored
+        asyncio.run(server._handle_peer_packet(pkt, server.direct_writers["peer-b"], "peer-b"))
+
+        self.assertEqual(len(tun_writes), 1)
+        self.assertEqual(ipaddress.IPv6Address(tun_writes[0][0][24:40]), server._active_server_ipv6)
+        self.assertEqual([pid for pid, _ in queued], ["peer-b"])
+        self.assertEqual(queued[0][1][7], 63)
+
+
+class CoordinatorPoolRandomizationTests(unittest.TestCase):
+    def test_select_pool_ports_randomizes_both_sides_on_lan_and_wan(self) -> None:
+        coord = object.__new__(Coordinator)
+        coord._last_pair_punch_at = {}
+        coord._pool_cursor = {}
+        left = SimpleNamespace(
+            listen_port=7444,
+            ipv4_port_pool=[],
+            ipv6_port_pool=[(7444 + i, 10000 + i) for i in range(8)],
+        )
+        right = SimpleNamespace(
+            listen_port=7444,
+            ipv4_port_pool=[],
+            ipv6_port_pool=[(7444 + i, 20000 + i) for i in range(8)],
+        )
+        lan_choices = {
+            coord._select_pool_ports("IPv6", ("legal", "a", "b"), left, right, 7444, 7444, True)[:2]
+            for _ in range(20)
+        }
+        self.assertGreater(len(lan_choices), 1)
+        self.assertTrue(any(lp != rp for lp, rp in lan_choices))
+
+        wan_choices = {
+            coord._select_pool_ports("IPv6", ("legal", "a", "b"), left, right, 10000, 20000, False)
+            for _ in range(20)
+        }
+        self.assertGreater(len(wan_choices), 1)
+
+
+class CliSettingsTests(unittest.TestCase):
+    def test_apply_toml_settings_updates_prefix_and_booleans(self) -> None:
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "server.toml"
+            cfg.write_text("[ipv6]\nprefix = \"fd00::/64\"\n[exit_node]\nenabled = true\n", encoding="utf-8")
+            applied = apply_toml_settings(cfg, ["prefix=fc00:1::/64", "exit_node.enabled=false"])
+            self.assertEqual(applied["ipv6.prefix"], "fc00:1::/64")
+            self.assertEqual(applied["exit_node.enabled"], False)
+            content = cfg.read_text(encoding="utf-8")
+            self.assertIn('prefix = "fc00:1::/64"', content)
+            self.assertIn("enabled = false", content)
 
 
 if __name__ == "__main__":

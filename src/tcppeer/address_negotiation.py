@@ -27,7 +27,7 @@ class PeerAddressAssignment:
 
 
 def encode_addr_req(peer_id: str) -> bytes:
-    return ControlMessage("ADDR-REQ", {"Peer-ID": peer_id}).encode()
+    return ControlMessage("REQ-ADDR", {"Peer-ID": peer_id}).encode()
 
 
 def encode_get_addr(peer_id: str) -> bytes:

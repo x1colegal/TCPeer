@@ -2,6 +2,13 @@
 
 All notable changes to TCPeer are documented in this file.
 
+## [1.0-beta.129] - 2026-12-15
+
+### Added
+- Support in-band PeerNet All Peers UDP/ICMP(v6) multicast to `<PD>::616c:6c70:6565:7273` (`"allpeers"` in ASCII) and IPv4 `<subnet>.255` across Python Exit Nodes, Linux clients, and Android clients: originators fan out to all connected peers, intermediate nodes deduplicate and forward with `TTL/Hop Limit - 1`, and recipients rewrite destination to their local overlay IPv4/IPv6 so kernels/apps reply in unicast.
+- Rename `TPCP/2 ADDR-REQ` to `TPCP/2 REQ-ADDR` across Python and Android (`protocol.py`, `address_negotiation.py`, `server.py`, `AddressNegotiation.kt`, `TcpPeerProtocol.kt`).
+- Add `--change-settings KEY=VALUE ...` to `tcppeer` and `tcppeer-devices` CLIs to update Exit Node, Client, and Coordinator TOML settings (`cli.py`, `devices_cli.py`, `config.py`).
+
 ## [1.0-beta.128] - 2026-12-14
 
 ### Fixed

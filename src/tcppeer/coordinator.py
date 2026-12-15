@@ -833,14 +833,16 @@ class Coordinator:
     ) -> tuple[int, int, int, int]:
         left_def_local = left.listen_port or 7444
         right_def_local = right.listen_port or 7444
+        raw_left_pool = left.ipv6_port_pool if family == "IPv6" else left.ipv4_port_pool
+        raw_right_pool = right.ipv6_port_pool if family == "IPv6" else right.ipv4_port_pool
         if use_local_candidates:
-            return left_def_local, right_def_local, default_left_pub, default_right_pub
-        left_pool = (left.ipv6_port_pool if family == "IPv6" else left.ipv4_port_pool) or [
-            (left_def_local, default_left_pub),
-        ]
-        right_pool = (right.ipv6_port_pool if family == "IPv6" else right.ipv4_port_pool) or [
-            (right_def_local, default_right_pub),
-        ]
+            left_locals = sorted({lp for lp, _ in raw_left_pool}) if len(raw_left_pool) > 1 else list(range(left_def_local, left_def_local + 8))
+            right_locals = sorted({lp for lp, _ in raw_right_pool}) if len(raw_right_pool) > 1 else list(range(right_def_local, right_def_local + 8))
+            left_pool = [(lp, lp) for lp in left_locals]
+            right_pool = [(lp, lp) for lp in right_locals]
+        else:
+            left_pool = raw_left_pool or [(left_def_local, default_left_pub)]
+            right_pool = raw_right_pool or [(right_def_local, default_right_pub)]
         key = (family, pair)
         now = time.monotonic()
         last_at = self._last_pair_punch_at.get(key, 0.0)

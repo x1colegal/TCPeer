@@ -42,7 +42,7 @@ class AddressNegotiationTest {
     fun encodesAddrReqAndGetAddrFrames() {
         val req = AddressNegotiation.encodeAddrReq("phone-1").toString(Charsets.US_ASCII)
         val refresh = AddressNegotiation.encodeGetAddr("phone-1").toString(Charsets.US_ASCII)
-        assertTrue(req.startsWith("TPCP/2 ADDR-REQ\r\n"))
+        assertTrue(req.startsWith("TPCP/2 REQ-ADDR\r\n"))
         assertTrue(req.contains("Peer-ID: phone-1\r\n"))
         assertTrue(refresh.startsWith("TPCP/2 GET-ADDR\r\n"))
         assertFalse(req == refresh)

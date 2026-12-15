@@ -137,7 +137,7 @@ class TcpPeerProtocolTest {
     fun addrReqAndGetAddrAreTpcpControlFrames() {
         val req = AddressNegotiation.encodeAddrReq("s24").toString(Charsets.US_ASCII)
         val get = AddressNegotiation.encodeGetAddr("s24").toString(Charsets.US_ASCII)
-        assertTrue(req.startsWith("TPCP/2 ADDR-REQ\r\n"))
+        assertTrue(req.startsWith("TPCP/2 REQ-ADDR\r\n"))
         assertTrue(get.startsWith("TPCP/2 GET-ADDR\r\n"))
     }
 
@@ -151,6 +151,48 @@ class TcpPeerProtocolTest {
     fun coordinatorAddressAcceptsBracketedIpv6() {
         val addresses = TransportPolicy.resolveTcpAddresses("[::1]")
         assertTrue(addresses.any { it.hostAddress?.contains(':') == true })
+    }
+
+    @Test
+    fun pdMulticastDetectsAndRewritesIpv6AndIpv4AllPeersAndTtl() {
+        val src = InetAddress.getByName("2001:f00d:beef:7f00::10").address
+        val mcast = InetAddress.getByName("2001:f00d:beef:7f00:616c:6c70:6565:7273").address
+        val localGua = InetAddress.getByName("2001:f00d:beef:7f00::42") as java.net.Inet6Address
+        val pkt = ByteArray(48).apply {
+            this[0] = 0x60.toByte()
+            this[5] = 8
+            this[6] = 58
+            this[7] = 64
+            System.arraycopy(src, 0, this, 8, 16)
+            System.arraycopy(mcast, 0, this, 24, 16)
+            this[40] = 128.toByte()
+        }
+
+        assertTrue(isPdMulticastIpv6(pkt))
+        assertTrue(isAllPeersPacket(pkt))
+        val rewritten = rewriteIpv6Destination(pkt, localGua)
+        assertEquals(localGua, InetAddress.getByAddress(rewritten.copyOfRange(24, 40)))
+        val fwd = decrementTtlOrHopLimit(pkt)!!
+        assertEquals(63, fwd[7].toInt() and 0xFF)
+        val deduper = PdMulticastDeduper()
+        assertFalse(deduper.seenOrAdd(pkt))
+        assertTrue(deduper.seenOrAdd(fwd))
+
+        val src4 = InetAddress.getByName("10.50.0.10").address
+        val dst4 = InetAddress.getByName("10.50.0.255").address
+        val local4 = InetAddress.getByName("10.50.0.42") as java.net.Inet4Address
+        val pkt4 = ByteArray(28).apply {
+            this[0] = 0x45.toByte()
+            this[3] = 28
+            this[8] = 64
+            this[9] = 1
+            System.arraycopy(src4, 0, this, 12, 4)
+            System.arraycopy(dst4, 0, this, 16, 4)
+        }
+        assertTrue(isAllPeersIpv4(pkt4))
+        val rewritten4 = rewriteIpv4Destination(pkt4, local4)
+        assertEquals(local4, InetAddress.getByAddress(rewritten4.copyOfRange(16, 20)))
+        assertEquals(63, decrementTtlOrHopLimit(pkt4)!![8].toInt() and 0xFF)
     }
 
     @Test

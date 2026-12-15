@@ -477,7 +477,34 @@ class Client(Server):
         command += ["dev", device]
         subprocess.run(command, check=True, capture_output=True, text=True)
 
+    def _local_ipv6_for_prefix(self, prefix_bytes: bytes) -> ipaddress.IPv6Address | None:
+        if self._overlay_ipv6 is not None and self._overlay_ipv6.packed[:8] == prefix_bytes:
+            return self._overlay_ipv6
+        for sec in self._secondary_assignments.values():
+            if sec.ipv6.packed[:8] == prefix_bytes:
+                return sec.ipv6
+        return None
+
+    def _local_ipv4_for_subnet(self, dst_bytes: bytes) -> ipaddress.IPv4Address | None:
+        dst_ip = ipaddress.IPv4Address(dst_bytes)
+        if self._overlay_ipv4 is not None:
+            primary_net = ipaddress.IPv4Network(f"{self._overlay_ipv4}/{self._overlay_ipv4_prefix}", strict=False)
+            if dst_ip in primary_net:
+                return self._overlay_ipv4
+        for sec in self._secondary_assignments.values():
+            sec_net = ipaddress.IPv4Network(f"{sec.ipv4}/{sec.ipv4_prefix}", strict=False)
+            if dst_ip in sec_net:
+                return sec.ipv4
+        return None
+
     async def _handle_peer_packet(self, packet: bytes, writer, peer_id: str) -> None:
+        async def deliver_local(local_pkt: bytes) -> None:
+            self._queue_tun_packet(peer_id, local_pkt)
+
+        if await self._handle_multicast_peer_packet(
+            packet, peer_id, local_deliver=deliver_local,
+        ):
+            return
         self._queue_tun_packet(peer_id, packet)
 
 

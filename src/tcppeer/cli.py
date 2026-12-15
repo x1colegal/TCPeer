@@ -15,7 +15,12 @@ import socket
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tcppeer.config import ClientConfig, ConfigurationError, ServerConfig
+from tcppeer.config import (
+    ClientConfig,
+    ConfigurationError,
+    ServerConfig,
+    apply_toml_settings,
+)
 from tcppeer.state import StateStore
 
 
@@ -271,7 +276,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--automatic", action="store_true",
         help="with rename, restore the automatic Linux hostname",
     )
-    parser.add_argument("command", choices=("status", "peers", "leases", "sessions", "addresses", "transport", "stats", "ping", "rename"))
+    parser.add_argument(
+        "--change-settings", nargs="+", metavar="KEY=VALUE",
+        help="update one or more config settings (e.g. prefix=fc00::/64 routing.default_route=true)",
+    )
+    parser.add_argument("command", nargs="?", choices=("status", "peers", "leases", "sessions", "addresses", "transport", "stats", "ping", "rename"))
     parser.add_argument("target", nargs="?", help="Device name, or a Peer-ID when --peer-id is used")
     return parser
 
@@ -280,6 +289,14 @@ def main() -> None:
     args = build_parser().parse_args()
     try:
         config_path = Path(args.config) if args.config else _default_config_path(args.instance)
+        if args.change_settings:
+            applied = apply_toml_settings(config_path, args.change_settings, validator=_load_config)
+            for key, value in applied.items():
+                print(f"Updated {key} = {value}")
+            if not args.command:
+                return
+        if not args.command:
+            raise SystemExit("Usage: tcppeer [--config CONFIG] COMMAND [TARGET]")
         config = _load_config(config_path)
         if args.command == "ping":
             if not args.target:

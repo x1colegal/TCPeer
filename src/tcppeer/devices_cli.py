@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 import sys
 
-from tcppeer.config import ConfigurationError, CoordinatorConfig
+from tcppeer.config import ConfigurationError, CoordinatorConfig, apply_toml_settings
 
 DEFAULT_SOCKET = Path("/run/tcppeer/coordinator-admin.sock")
 
@@ -46,7 +46,11 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--config", type=Path, help="coordinator config file (default: /etc/tcppeer/coordinator.toml)")
     result.add_argument("--instance", help="named coordinator instance (e.g. '2' for coordinator-2.toml)")
     result.add_argument("--socket", type=Path, help=argparse.SUPPRESS)
-    commands = result.add_subparsers(dest="command", required=True)
+    result.add_argument(
+        "--change-settings", nargs="+", metavar="KEY=VALUE",
+        help="update one or more coordinator config settings (e.g. port=7453)",
+    )
+    commands = result.add_subparsers(dest="command", required=False)
     commands.add_parser("list", help="list all known devices")
     remove = commands.add_parser("remove", help="remove a known device by Peer-ID")
     remove.add_argument("peer_id", help="exact Peer-ID to remove")
@@ -68,9 +72,27 @@ def _resolve_socket(args: argparse.Namespace) -> Path:
     return DEFAULT_SOCKET
 
 
+def _resolve_config_path(args: argparse.Namespace) -> Path:
+    if args.config is not None:
+        return args.config
+    if args.instance:
+        return Path(f"/etc/tcppeer/coordinator-{args.instance}.toml")
+    return Path("/etc/tcppeer/coordinator.toml")
+
+
 def main() -> None:
     args = parser().parse_args()
     try:
+        if args.change_settings:
+            cfg_path = _resolve_config_path(args)
+            applied = apply_toml_settings(cfg_path, args.change_settings, validator=CoordinatorConfig.from_file)
+            for key, value in applied.items():
+                print(f"Updated {key} = {value}")
+            if not args.command:
+                return
+        if not args.command:
+            parser().print_help()
+            raise SystemExit(2)
         socket_path = _resolve_socket(args)
         if args.command == "list":
             lines = asyncio.run(request("LIST", socket_path))

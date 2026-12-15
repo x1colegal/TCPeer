@@ -33,10 +33,15 @@ from tcppeer.auth import authentication_proof, proof_matches
 from tcppeer.dns import discover_upstream_dns
 from tcppeer.exit_node import ExitNodeFirewall
 from tcppeer.packet import (
+    PdMulticastDeduper,
     build_tcp_reset,
     build_tcp_reset_for_flow,
+    decrement_ttl_or_hop_limit,
+    is_allpeers_packet,
     is_tcp_syn,
     parse_tcp_flow,
+    rewrite_ipv4_destination,
+    rewrite_ipv6_destination,
 )
 from tcppeer.protocol import ControlMessage, ProtocolError, encode_data, encode_data_plane_control, encode_tpp_control, read_control, read_data
 from tcppeer.pd import PrefixDelegationClient, discover_ipv6_upstream, router_address, slaac_subnet
@@ -314,6 +319,7 @@ class Server:
         self._primary_exit_peer_id: str | None = None
         self._secondary_exit_assigned = False
         self._secondary_exit_assignment: PeerAddressAssignment | None = None
+        self._multicast_dedup = PdMulticastDeduper()
 
     def _registration_role(self) -> str:
         return "Exit-Node"
@@ -1711,7 +1717,7 @@ class Server:
                 if handler is not None:
                     await handler(control, peer_id=peer_id)
                 return
-            if control.command not in {"ADDR-REQ", "GET-ADDR"}:
+            if control.command not in {"REQ-ADDR", "GET-ADDR"}:
                 return
             assignment = self._assignment_for_peer(peer_id)
             response = encode_addr_info(assignment)
@@ -2166,10 +2172,68 @@ class Server:
             except Exception as exc:
                 LOG.debug("Could not write disconnect TCP reset to TUN for %s: %s", peer_id, exc)
 
+    def _local_ipv6_for_prefix(self, prefix_bytes: bytes) -> ipaddress.IPv6Address | None:
+        if self._active_server_ipv6.packed[:8] == prefix_bytes:
+            return self._active_server_ipv6
+        sec = getattr(self, "_secondary_exit_assignment", None)
+        if sec is not None and sec.ipv6.packed[:8] == prefix_bytes:
+            return sec.ipv6
+        return None
+
+    def _local_ipv4_for_subnet(self, dst_bytes: bytes) -> ipaddress.IPv4Address | None:
+        dst_ip = ipaddress.IPv4Address(dst_bytes)
+        if dst_ip in self.config.ipv4_subnet:
+            return self._active_server_ipv4
+        sec = getattr(self, "_secondary_exit_assignment", None)
+        if sec is not None:
+            sec_net = ipaddress.IPv4Network(f"{sec.ipv4}/{sec.ipv4_prefix}", strict=False)
+            if dst_ip in sec_net:
+                return sec.ipv4
+        return None
+
+    async def _handle_multicast_peer_packet(
+        self, packet: bytes, peer_id: str, *, local_deliver,
+    ) -> bool:
+        if not is_allpeers_packet(packet):
+            return False
+        dedup = getattr(self, "_multicast_dedup", None)
+        if dedup is None:
+            dedup = PdMulticastDeduper()
+            self._multicast_dedup = dedup
+        if dedup.seen_or_add(packet):
+            return True
+        if (packet[0] >> 4) == 4:
+            local_ip4 = self._local_ipv4_for_subnet(packet[16:20])
+            if local_ip4 is not None:
+                await local_deliver(rewrite_ipv4_destination(packet, local_ip4))
+        else:
+            local_ip6 = self._local_ipv6_for_prefix(packet[24:32])
+            if local_ip6 is not None:
+                await local_deliver(rewrite_ipv6_destination(packet, local_ip6))
+        forwarded = decrement_ttl_or_hop_limit(packet)
+        if forwarded is not None:
+            for other_id, other_writer in list(self.direct_writers.items()):
+                if other_id != peer_id:
+                    self._queue_peer_data(other_id, other_writer, forwarded)
+        return True
+
     async def _tun_loop(self) -> None:
         immediate_packets = 0
         while True:
             packet = await self._read_tun()
+            if is_allpeers_packet(packet):
+                dedup = getattr(self, "_multicast_dedup", None)
+                if dedup is None:
+                    dedup = PdMulticastDeduper()
+                    self._multicast_dedup = dedup
+                dedup.seen_or_add(packet)
+                for target_id, target_writer in list(self.direct_writers.items()):
+                    self._queue_peer_data(target_id, target_writer, packet)
+                immediate_packets += 1
+                if immediate_packets >= 32:
+                    immediate_packets = 0
+                    await asyncio.sleep(0)
+                continue
             peer_id = self._peer_for_packet(packet)
             writer = self.direct_writers.get(peer_id) if peer_id else None
             if writer is not None and peer_id is not None:
@@ -2301,6 +2365,12 @@ class Server:
                     loop.remove_reader(self.tun.fd)
 
     async def _handle_peer_packet(self, packet: bytes, writer, peer_id: str) -> None:
+        if await self._handle_multicast_peer_packet(
+            packet,
+            peer_id,
+            local_deliver=lambda local_pkt: self._write_tun(local_pkt, peer_id),
+        ):
+            return
         destination_peer = self._peer_for_packet(packet)
         destination_writer = self.direct_writers.get(destination_peer) if destination_peer else None
         if destination_writer is not None and destination_peer != peer_id:

@@ -21,7 +21,7 @@ data class PeerAddressAssignment(
 
 object AddressNegotiation {
     fun encodeAddrReq(peerId: String): ByteArray =
-        ControlMessage("ADDR-REQ", mapOf("Peer-ID" to peerId)).encode()
+        ControlMessage("REQ-ADDR", mapOf("Peer-ID" to peerId)).encode()
 
     fun encodeGetAddr(peerId: String): ByteArray =
         ControlMessage("GET-ADDR", mapOf("Peer-ID" to peerId)).encode()

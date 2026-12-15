@@ -887,6 +887,7 @@ class TcpPeerVpnService : VpnService() {
             )
             val peerOutputs = ConcurrentHashMap<String, java.io.OutputStream>()
             peerOutputs[targetPeerId] = primaryDataOutput
+            activePeerOutputs = peerOutputs
             meshSockets[targetPeerId] = direct
             meshSocketKeys[targetPeerId] = connectionKey(direct)
             meshEndpoints[targetPeerId] = formatSocketEndpoint(direct)
@@ -1655,6 +1656,36 @@ class TcpPeerVpnService : VpnService() {
         ) }
     }
 
+    private fun localIpv6ForPrefix(packet: ByteArray): Inet6Address? {
+        val candidates = buildList {
+            currentAddressAssignment?.ipv6?.let(::add)
+            secondaryAddressAssignments.values.forEach { add(it.ipv6) }
+        }
+        return candidates.firstOrNull { addr ->
+            val raw = addr.address
+            var match = true
+            for (i in 0 until 8) {
+                if (raw[i] != packet[24 + i]) {
+                    match = false
+                    break
+                }
+            }
+            match
+        }
+    }
+
+    private fun localIpv4ForSubnet(packet: ByteArray): Inet4Address? {
+        val dst = runCatching { InetAddress.getByAddress(packet.copyOfRange(16, 20)) as? Inet4Address }.getOrNull()
+            ?: return null
+        val candidates = buildList {
+            currentAddressAssignment?.let { add(it.ipv4 to it.ipv4PrefixLength) }
+            secondaryAddressAssignments.values.forEach { add(it.ipv4 to it.ipv4PrefixLength) }
+        }
+        return candidates.firstOrNull { (addr, prefixLen) ->
+            networkAddress(dst, prefixLen) == networkAddress(addr, prefixLen)
+        }?.first
+    }
+
     private fun processInboundPacket(
         packet: ByteArray,
         peerId: String,
@@ -1663,6 +1694,37 @@ class TcpPeerVpnService : VpnService() {
         tunPackets: TunPacketSink,
         length: Int = packet.size,
     ): Int {
+        if (com.tcppeer.android.protocol.isAllPeersPacket(packet, length)) {
+            if (multicastDeduper.seenOrAdd(packet, length)) return 0
+            if ((packet[0].toInt() ushr 4) == 4) {
+                localIpv4ForSubnet(packet)?.let { localIp4 ->
+                    val localPacket = com.tcppeer.android.protocol.rewriteIpv4Destination(packet, localIp4, length)
+                    if (!tunPackets.offer(localPacket, localPacket.size)) {
+                        Log.w(TAG, "TUN receive queue full; dropping all-peers IPv4 packet from peer_id=$peerId")
+                    }
+                }
+            } else {
+                localIpv6ForPrefix(packet)?.let { localIp6 ->
+                    val localPacket = com.tcppeer.android.protocol.rewriteIpv6Destination(packet, localIp6, length)
+                    if (!tunPackets.offer(localPacket, localPacket.size)) {
+                        Log.w(TAG, "TUN receive queue full; dropping all-peers IPv6 packet from peer_id=$peerId")
+                    }
+                }
+            }
+            com.tcppeer.android.protocol.decrementTtlOrHopLimit(packet, length)?.let { forwarded ->
+                activePeerOutputs.forEach { (otherId, otherOut) ->
+                    if (otherId != peerId) {
+                        runCatching {
+                            synchronized(otherOut) {
+                                TcpPeerProtocol.writeData(otherOut, forwarded, 0, forwarded.size)
+                                otherOut.flush()
+                            }
+                        }
+                    }
+                }
+            }
+            return 0
+        }
         if (isHostIsolated(packet, length, overlayIpv6)) return 0
         if (!tunPackets.offer(packet, length))
             Log.w(TAG, "TUN receive queue full; dropping packet from peer_id=$peerId")
@@ -2330,6 +2392,9 @@ class TcpPeerVpnService : VpnService() {
     private var activeTunInputRef: java.util.concurrent.atomic.AtomicReference<java.io.FileInputStream>? = null
     private val secondaryAddressAssignments =
         ConcurrentHashMap<String, com.tcppeer.android.protocol.PeerAddressAssignment>()
+    private val multicastDeduper = com.tcppeer.android.protocol.PdMulticastDeduper()
+    @Volatile
+    private var activePeerOutputs: Map<String, java.io.OutputStream> = emptyMap()
 
     private fun isSecondaryExitNode(peerId: String): Boolean =
         peerId != activeVpnConfig?.targetPeerId &&
@@ -2657,6 +2722,18 @@ class TcpPeerVpnService : VpnService() {
 
                 val destination = packetDestination(buffer, count)
                 if (isOutboundLanBlocked(buffer, count)) {
+                    continue
+                }
+                if (com.tcppeer.android.protocol.isAllPeersPacket(buffer, count)) {
+                    multicastDeduper.seenOrAdd(buffer, count)
+                    peerOutputs.values.distinct().forEach { out ->
+                        runCatching {
+                            synchronized(out) {
+                                TcpPeerProtocol.writeData(out, buffer, 0, count)
+                                out.flush()
+                            }
+                        }
+                    }
                     continue
                 }
                 val directPeer = TcpPeerRuntime.state.value.devices.firstOrNull { device ->

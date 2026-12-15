@@ -5,7 +5,10 @@ import java.io.ByteArrayInputStream
 import java.io.EOFException
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.Inet4Address
+import java.net.Inet6Address
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 
 internal const val CONTROL_PROTOCOL = "TPCP/2"
 private const val MAX_CONTROL_SIZE = 16_384
@@ -547,9 +550,153 @@ private fun InputStream.readDataPlaneTpcp(first: Int): ControlMessage {
         }
     }
     val message = TcpPeerProtocol.readControl(ByteArrayInputStream(bytes.copyOf(size)))
-    if (message.command !in setOf("PING", "KEEPALIVE", "PONG", "IS-TCP-ALIVE?", "TCP-IS-ALIVE!", "TPP-PING", "TPP-PONG", "ADDR-REQ", "GET-ADDR", "ADDR-INFO"))
+    if (message.command !in setOf("PING", "KEEPALIVE", "PONG", "IS-TCP-ALIVE?", "TCP-IS-ALIVE!", "TPP-PING", "TPP-PONG", "REQ-ADDR", "GET-ADDR", "ADDR-INFO"))
         throw ProtocolException("Invalid data-plane TPCP message")
     return message
+}
+
+private val PD_MULTICAST_IID = byteArrayOf(0x61, 0x6c, 0x6c, 0x70, 0x65, 0x65, 0x72, 0x73)
+
+fun isPdMulticastIpv6(packet: ByteArray, length: Int = packet.size): Boolean {
+    if (length < 40 || (packet[0].toInt() ushr 4) != 6) return false
+    val proto = packet[6].toInt() and 0xFF
+    if (proto != 17 && proto != 58) return false
+    for (i in 0 until 8) {
+        if (packet[32 + i] != PD_MULTICAST_IID[i]) return false
+    }
+    return true
+}
+
+fun isAllPeersIpv4(packet: ByteArray, length: Int = packet.size): Boolean {
+    if (length < 20 || (packet[0].toInt() ushr 4) != 4) return false
+    val proto = packet[9].toInt() and 0xFF
+    if (proto != 1 && proto != 17) return false
+    return (packet[19].toInt() and 0xFF) == 255
+}
+
+fun isAllPeersPacket(packet: ByteArray, length: Int = packet.size): Boolean =
+    isPdMulticastIpv6(packet, length) || isAllPeersIpv4(packet, length)
+
+private fun updateChecksum16(oldChecksum: Int, oldBytes: ByteArray, oldOffset: Int, newBytes: ByteArray, byteLen: Int = 16): Int {
+    var acc = oldChecksum.inv() and 0xFFFF
+    var i = 0
+    while (i < byteLen) {
+        val oldWord = ((oldBytes[oldOffset + i].toInt() and 0xFF) shl 8) or
+            (oldBytes[oldOffset + i + 1].toInt() and 0xFF)
+        val newWord = ((newBytes[i].toInt() and 0xFF) shl 8) or
+            (newBytes[i + 1].toInt() and 0xFF)
+        acc += (oldWord.inv() and 0xFFFF) + newWord
+        i += 2
+    }
+    while ((acc ushr 16) != 0) {
+        acc = (acc and 0xFFFF) + (acc ushr 16)
+    }
+    return acc.inv() and 0xFFFF
+}
+
+fun rewriteIpv4Destination(packet: ByteArray, newDst: Inet4Address, length: Int = packet.size): ByteArray {
+    if (length < 20 || (packet[0].toInt() ushr 4) != 4) return packet.copyOf(length)
+    val newDstBytes = newDst.address
+    val out = packet.copyOf(length)
+    val oldHdrCksum = ((out[10].toInt() and 0xFF) shl 8) or (out[11].toInt() and 0xFF)
+    val newHdrCksum = updateChecksum16(oldHdrCksum, packet, 16, newDstBytes, byteLen = 4)
+    out[10] = (newHdrCksum ushr 8).toByte()
+    out[11] = (newHdrCksum and 0xFF).toByte()
+    val ihl = (out[0].toInt() and 0x0F) * 4
+    val proto = out[9].toInt() and 0xFF
+    if (proto == 17 && ihl >= 20 && length >= ihl + 8) {
+        val oldUdpCksum = ((out[ihl + 6].toInt() and 0xFF) shl 8) or (out[ihl + 7].toInt() and 0xFF)
+        if (oldUdpCksum != 0) {
+            var newUdpCksum = updateChecksum16(oldUdpCksum, packet, 16, newDstBytes, byteLen = 4)
+            if (newUdpCksum == 0) newUdpCksum = 0xFFFF
+            out[ihl + 6] = (newUdpCksum ushr 8).toByte()
+            out[ihl + 7] = (newUdpCksum and 0xFF).toByte()
+        }
+    }
+    System.arraycopy(newDstBytes, 0, out, 16, 4)
+    return out
+}
+
+fun rewriteIpv6Destination(packet: ByteArray, newDst: Inet6Address, length: Int = packet.size): ByteArray {
+    if (length < 40 || (packet[0].toInt() ushr 4) != 6) return packet.copyOf(length)
+    val newDstBytes = newDst.address
+    val out = packet.copyOf(length)
+    val proto = out[6].toInt() and 0xFF
+    val cksumOffset = when (proto) {
+        17 -> 46
+        58 -> 42
+        else -> -1
+    }
+    if (cksumOffset >= 0 && length >= cksumOffset + 2) {
+        val oldCksum = ((out[cksumOffset].toInt() and 0xFF) shl 8) or
+            (out[cksumOffset + 1].toInt() and 0xFF)
+        var newCksum = updateChecksum16(oldCksum, packet, 24, newDstBytes, byteLen = 16)
+        if (proto == 17 && newCksum == 0) newCksum = 0xFFFF
+        out[cksumOffset] = (newCksum ushr 8).toByte()
+        out[cksumOffset + 1] = (newCksum and 0xFF).toByte()
+    }
+    System.arraycopy(newDstBytes, 0, out, 24, 16)
+    return out
+}
+
+fun decrementTtlOrHopLimit(packet: ByteArray, length: Int = packet.size): ByteArray? {
+    if (length < 1) return null
+    val version = packet[0].toInt() ushr 4
+    if (version == 4 && length >= 20) {
+        val ttl = packet[8].toInt() and 0xFF
+        if (ttl <= 1) return null
+        val out = packet.copyOf(length)
+        val newWord = byteArrayOf((ttl - 1).toByte(), out[9])
+        val oldHdrCksum = ((out[10].toInt() and 0xFF) shl 8) or (out[11].toInt() and 0xFF)
+        val newHdrCksum = updateChecksum16(oldHdrCksum, packet, 8, newWord, byteLen = 2)
+        out[8] = newWord[0]
+        out[10] = (newHdrCksum ushr 8).toByte()
+        out[11] = (newHdrCksum and 0xFF).toByte()
+        return out
+    }
+    if (version == 6 && length >= 40) {
+        val hopLimit = packet[7].toInt() and 0xFF
+        if (hopLimit <= 1) return null
+        val out = packet.copyOf(length)
+        out[7] = (hopLimit - 1).toByte()
+        return out
+    }
+    return null
+}
+
+fun decrementIpv6HopLimit(packet: ByteArray, length: Int = packet.size): ByteArray? =
+    decrementTtlOrHopLimit(packet, length)
+
+class PdMulticastDeduper(
+    private val maxEntries: Int = 512,
+    private val ttlMillis: Long = 5_000L,
+) {
+    private val seen = LinkedHashMap<String, Long>(64, 0.75f, true)
+
+    @Synchronized
+    fun seenOrAdd(packet: ByteArray, length: Int = packet.size): Boolean {
+        val now = System.currentTimeMillis()
+        val cutoff = now - ttlMillis
+        val iter = seen.entries.iterator()
+        while (iter.hasNext()) {
+            if (iter.next().value < cutoff) iter.remove() else break
+        }
+        val offset = if (length >= 20 && (packet[0].toInt() ushr 4) == 4) 12 else 8
+        val digest = MessageDigest.getInstance("SHA-256").apply {
+            update(packet, offset, (length - offset).coerceAtLeast(0))
+        }.digest()
+        val key = digest.joinToString("") { "%02x".format(it) }
+        if (seen.containsKey(key)) {
+            seen[key] = now
+            return true
+        }
+        seen[key] = now
+        while (seen.size > maxEntries) {
+            val eldest = seen.entries.iterator().next().key
+            seen.remove(eldest)
+        }
+        return false
+    }
 }
 
 private fun InputStream.readIntoExactly(destination: ByteArray, offset: Int, length: Int) {

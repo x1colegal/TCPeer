@@ -256,10 +256,117 @@ class ServerConfig:
             )
         except KeyError as exc:
             raise ConfigurationError(f"missing required setting: {exc.args[0]}") from exc
-        except ValueError as exc:
-            if isinstance(exc, ConfigurationError):
-                raise
-            raise ConfigurationError(str(exc)) from exc
+
+
+def _parse_toml_cli_value(raw: str) -> object:
+    lowered = raw.strip().casefold()
+    if lowered in {"true", "yes"}:
+        return True
+    if lowered in {"false", "no"}:
+        return False
+    if raw.strip().startswith("[") and raw.strip().endswith("]"):
+        inner = raw.strip()[1:-1].strip()
+        if not inner:
+            return []
+        return [_parse_toml_cli_value(item.strip().strip("\"'")) for item in inner.split(",")]
+    try:
+        return int(raw.strip())
+    except ValueError:
+        return raw
+
+
+def _format_toml_cli_value(value: object) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, list):
+        return "[" + ", ".join(_format_toml_cli_value(item) for item in value) + "]"
+    escaped = str(value).replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def apply_toml_settings(
+    config_path: Path,
+    updates: list[str],
+    *,
+    validator=None,
+) -> dict[str, object]:
+    """Update one or more section.key=value (or unambiguous key=value) entries in a TOML config."""
+    text = config_path.read_text(encoding="utf-8")
+    parsed = tomllib.loads(text)
+    applied: dict[str, object] = {}
+    lines = text.splitlines(keepends=True)
+
+    for item in updates:
+        if "=" not in item:
+            raise ConfigurationError(f"Expected KEY=VALUE in --change-settings, got {item!r}")
+        raw_key, raw_val = item.split("=", 1)
+        raw_key = raw_key.strip()
+        value = _parse_toml_cli_value(raw_val)
+        if "." in raw_key:
+            section, key = raw_key.split(".", 1)
+        else:
+            matches = [
+                sec for sec, table in parsed.items()
+                if isinstance(table, dict) and raw_key in table
+            ]
+            if len(matches) == 1:
+                section, key = matches[0], raw_key
+            elif len(matches) > 1:
+                raise ConfigurationError(
+                    f"Ambiguous setting {raw_key!r}; specify section.key ({', '.join(f'{m}.{raw_key}' for m in matches)})"
+                )
+            else:
+                raise ConfigurationError(
+                    f"Unknown setting {raw_key!r}; specify section.key=value"
+                )
+
+        formatted = f"{key} = {_format_toml_cli_value(value)}\n"
+        current_section: str | None = None
+        replaced = False
+        section_end_idx: int | None = None
+        for idx, line in enumerate(lines):
+            stripped = line.strip()
+            if stripped.startswith("[") and stripped.endswith("]") and not stripped.startswith("[["):
+                if current_section == section:
+                    section_end_idx = idx
+                    break
+                current_section = stripped[1:-1].strip()
+                continue
+            if current_section == section and not stripped.startswith("#") and "=" in stripped:
+                existing_key = stripped.split("=", 1)[0].strip()
+                if existing_key == key:
+                    lines[idx] = formatted
+                    replaced = True
+                    break
+        if not replaced:
+            if section_end_idx is not None:
+                lines.insert(section_end_idx, formatted)
+            elif current_section == section:
+                lines.append(formatted)
+            else:
+                if lines and not lines[-1].endswith("\n"):
+                    lines[-1] += "\n"
+                lines.append(f"\n[{section}]\n{formatted}")
+        parsed.setdefault(section, {})
+        if isinstance(parsed[section], dict):
+            parsed[section][key] = value
+        applied[f"{section}.{key}"] = value
+
+    new_text = "".join(lines)
+    tmp_path = config_path.with_name(f".{config_path.name}.tmp")
+    tmp_path.write_text(new_text, encoding="utf-8")
+    try:
+        if validator is not None:
+            validator(tmp_path)
+        else:
+            tomllib.loads(new_text)
+        tmp_path.replace(config_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return applied
 
 
 @dataclass(frozen=True)
@@ -335,3 +442,114 @@ class ClientConfig:
             )
         except KeyError as exc:
             raise ConfigurationError(f"missing required setting: {exc.args[0]}") from exc
+
+
+def _parse_toml_cli_value(raw: str) -> object:
+    lowered = raw.strip().casefold()
+    if lowered in {"true", "yes"}:
+        return True
+    if lowered in {"false", "no"}:
+        return False
+    if raw.strip().startswith("[") and raw.strip().endswith("]"):
+        inner = raw.strip()[1:-1].strip()
+        if not inner:
+            return []
+        return [_parse_toml_cli_value(item.strip().strip("\"'")) for item in inner.split(",")]
+    try:
+        return int(raw.strip())
+    except ValueError:
+        return raw
+
+
+def _format_toml_cli_value(value: object) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, list):
+        return "[" + ", ".join(_format_toml_cli_value(item) for item in value) + "]"
+    escaped = str(value).replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def apply_toml_settings(
+    config_path: Path,
+    updates: list[str],
+    *,
+    validator=None,
+) -> dict[str, object]:
+    """Update one or more section.key=value (or unambiguous key=value) entries in a TOML config."""
+    text = config_path.read_text(encoding="utf-8")
+    parsed = tomllib.loads(text)
+    applied: dict[str, object] = {}
+    lines = text.splitlines(keepends=True)
+
+    for item in updates:
+        if "=" not in item:
+            raise ConfigurationError(f"Expected KEY=VALUE in --change-settings, got {item!r}")
+        raw_key, raw_val = item.split("=", 1)
+        raw_key = raw_key.strip()
+        value = _parse_toml_cli_value(raw_val)
+        if "." in raw_key:
+            section, key = raw_key.split(".", 1)
+        else:
+            matches = [
+                sec for sec, table in parsed.items()
+                if isinstance(table, dict) and raw_key in table
+            ]
+            if len(matches) == 1:
+                section, key = matches[0], raw_key
+            elif len(matches) > 1:
+                raise ConfigurationError(
+                    f"Ambiguous setting {raw_key!r}; specify section.key ({', '.join(f'{m}.{raw_key}' for m in matches)})"
+                )
+            else:
+                raise ConfigurationError(
+                    f"Unknown setting {raw_key!r}; specify section.key=value"
+                )
+
+        formatted = f"{key} = {_format_toml_cli_value(value)}\n"
+        current_section: str | None = None
+        replaced = False
+        section_end_idx: int | None = None
+        for idx, line in enumerate(lines):
+            stripped = line.strip()
+            if stripped.startswith("[") and stripped.endswith("]") and not stripped.startswith("[["):
+                if current_section == section:
+                    section_end_idx = idx
+                    break
+                current_section = stripped[1:-1].strip()
+                continue
+            if current_section == section and not stripped.startswith("#") and "=" in stripped:
+                existing_key = stripped.split("=", 1)[0].strip()
+                if existing_key == key:
+                    lines[idx] = formatted
+                    replaced = True
+                    break
+        if not replaced:
+            if section_end_idx is not None:
+                lines.insert(section_end_idx, formatted)
+            elif current_section == section:
+                lines.append(formatted)
+            else:
+                if lines and not lines[-1].endswith("\n"):
+                    lines[-1] += "\n"
+                lines.append(f"\n[{section}]\n{formatted}")
+        parsed.setdefault(section, {})
+        if isinstance(parsed[section], dict):
+            parsed[section][key] = value
+        applied[f"{section}.{key}"] = value
+
+    new_text = "".join(lines)
+    tmp_path = config_path.with_name(f".{config_path.name}.tmp")
+    tmp_path.write_text(new_text, encoding="utf-8")
+    try:
+        if validator is not None:
+            validator(tmp_path)
+        else:
+            tomllib.loads(new_text)
+        tmp_path.replace(config_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return applied

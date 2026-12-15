@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+import hashlib
 import ipaddress
 import struct
+import time
 
 from .ra import internet_checksum
 
+IPPROTO_ICMP = 1
 IPPROTO_UDP = 17
 IPPROTO_TCP = 6
+IPPROTO_ICMPV6 = 58
+PD_MULTICAST_IID = bytes.fromhex("616c6c7065657273")  # ::616c:6c70:6565:7273 ("allpeers" in ASCII)
 DHCP_SERVER_PORT = 67
 DHCP_CLIENT_PORT = 68
 
@@ -194,3 +200,145 @@ def build_dhcp_packet(payload: bytes, source: ipaddress.IPv4Address, destination
     checksum = internet_checksum(header)
     header = header[:10] + struct.pack("!H", checksum) + header[12:]
     return header + udp
+
+
+def is_pd_multicast_ipv6(packet: bytes) -> bool:
+    """Return True if packet is an IPv6 UDP/ICMPv6 datagram addressed to <PD>::616c:6c70:6565:7273."""
+    if len(packet) < 40 or (packet[0] >> 4) != 6:
+        return False
+    if packet[6] not in (IPPROTO_UDP, IPPROTO_ICMPV6):
+        return False
+    return packet[32:40] == PD_MULTICAST_IID
+
+
+def is_allpeers_ipv4(packet: bytes) -> bool:
+    """Return True if packet is an IPv4 UDP/ICMP datagram addressed to <subnet>.255."""
+    if len(packet) < 20 or (packet[0] >> 4) != 4:
+        return False
+    if packet[9] not in (IPPROTO_ICMP, IPPROTO_UDP):
+        return False
+    return packet[19] == 255
+
+
+def is_allpeers_packet(packet: bytes) -> bool:
+    return is_pd_multicast_ipv6(packet) or is_allpeers_ipv4(packet)
+
+
+def _update_checksum_16(old_cksum: int, old_bytes: bytes, new_bytes: bytes) -> int:
+    acc = (~old_cksum) & 0xFFFF
+    for idx in range(0, len(old_bytes), 2):
+        old_word = (old_bytes[idx] << 8) | old_bytes[idx + 1]
+        new_word = (new_bytes[idx] << 8) | new_bytes[idx + 1]
+        acc += ((~old_word) & 0xFFFF) + new_word
+    while acc >> 16:
+        acc = (acc & 0xFFFF) + (acc >> 16)
+    return (~acc) & 0xFFFF
+
+
+def rewrite_ipv4_destination(packet: bytes, new_dst: ipaddress.IPv4Address) -> bytes:
+    """Rewrite IPv4 destination address and incrementally update IPv4 + UDP checksums."""
+    if len(packet) < 20 or (packet[0] >> 4) != 4:
+        return packet
+    old_dst = packet[16:20]
+    new_dst_bytes = new_dst.packed
+    if old_dst == new_dst_bytes:
+        return packet
+    out = bytearray(packet)
+    out[16:20] = new_dst_bytes
+    old_hdr_cksum = (out[10] << 8) | out[11]
+    new_hdr_cksum = _update_checksum_16(old_hdr_cksum, old_dst, new_dst_bytes)
+    out[10] = (new_hdr_cksum >> 8) & 0xFF
+    out[11] = new_hdr_cksum & 0xFF
+    ihl = (out[0] & 0x0F) * 4
+    if out[9] == IPPROTO_UDP and ihl >= 20 and len(out) >= ihl + 8:
+        old_udp_cksum = (out[ihl + 6] << 8) | out[ihl + 7]
+        if old_udp_cksum != 0:
+            new_udp_cksum = _update_checksum_16(old_udp_cksum, old_dst, new_dst_bytes)
+            if new_udp_cksum == 0:
+                new_udp_cksum = 0xFFFF
+            out[ihl + 6] = (new_udp_cksum >> 8) & 0xFF
+            out[ihl + 7] = new_udp_cksum & 0xFF
+    return bytes(out)
+
+
+def decrement_ttl_or_hop_limit(packet: bytes) -> bytes | None:
+    """Return a copy with IPv4 TTL (and header checksum) or IPv6 Hop Limit decremented by 1, or None if <= 1."""
+    if not packet:
+        return None
+    version = packet[0] >> 4
+    if version == 4 and len(packet) >= 20:
+        if packet[8] <= 1:
+            return None
+        out = bytearray(packet)
+        old_word = bytes((out[8], out[9]))
+        out[8] -= 1
+        new_word = bytes((out[8], out[9]))
+        old_cksum = (out[10] << 8) | out[11]
+        new_cksum = _update_checksum_16(old_cksum, old_word, new_word)
+        out[10] = (new_cksum >> 8) & 0xFF
+        out[11] = new_cksum & 0xFF
+        return bytes(out)
+    if version == 6 and len(packet) >= 40:
+        if packet[7] <= 1:
+            return None
+        out = bytearray(packet)
+        out[7] -= 1
+        return bytes(out)
+    return None
+
+
+def rewrite_ipv6_destination(packet: bytes, new_dst: ipaddress.IPv6Address) -> bytes:
+    """Rewrite IPv6 destination address and incrementally update UDP/ICMPv6 checksum."""
+    if len(packet) < 40 or (packet[0] >> 4) != 6:
+        return packet
+    old_dst = packet[24:40]
+    new_dst_bytes = new_dst.packed
+    if old_dst == new_dst_bytes:
+        return packet
+    out = bytearray(packet)
+    out[24:40] = new_dst_bytes
+    proto = out[6]
+    cksum_offset = 46 if proto == IPPROTO_UDP else (42 if proto == IPPROTO_ICMPV6 else -1)
+    if cksum_offset >= 0 and len(out) >= cksum_offset + 2:
+        old_cksum = (out[cksum_offset] << 8) | out[cksum_offset + 1]
+        new_cksum = _update_checksum_16(old_cksum, old_dst, new_dst_bytes)
+        if proto == IPPROTO_UDP and new_cksum == 0:
+            new_cksum = 0xFFFF
+        out[cksum_offset] = (new_cksum >> 8) & 0xFF
+        out[cksum_offset + 1] = new_cksum & 0xFF
+    return bytes(out)
+
+
+def decrement_ipv6_hop_limit(packet: bytes) -> bytes | None:
+    """Deprecated alias for decrement_ttl_or_hop_limit."""
+    return decrement_ttl_or_hop_limit(packet)
+
+
+class PdMulticastDeduper:
+    """Short-window deduplication cache preventing mesh multicast forwarding loops."""
+
+    def __init__(self, max_entries: int = 512, ttl_seconds: float = 5.0):
+        self._max_entries = max_entries
+        self._ttl_seconds = ttl_seconds
+        self._seen: OrderedDict[bytes, float] = OrderedDict()
+
+    def seen_or_add(self, packet: bytes) -> bool:
+        now = time.monotonic()
+        cutoff = now - self._ttl_seconds
+        while self._seen:
+            oldest_key, oldest_ts = next(iter(self._seen.items()))
+            if oldest_ts >= cutoff:
+                break
+            self._seen.pop(oldest_key, None)
+        if packet and (packet[0] >> 4) == 4 and len(packet) >= 20:
+            body = packet[12:20] + packet[20:]
+        else:
+            body = packet[8:40] + packet[40:]
+        key = hashlib.blake2b(body, digest_size=16).digest()
+        if key in self._seen:
+            self._seen.move_to_end(key)
+            return True
+        self._seen[key] = now
+        while len(self._seen) > self._max_entries:
+            self._seen.popitem(last=False)
+        return False
