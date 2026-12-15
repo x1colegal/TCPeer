@@ -22,17 +22,25 @@ if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tcppeer.address_negotiation import (
+    Ipv4AddressAssignment,
+    Ipv6AddressAssignment,
     PeerAddressAssignment,
-    encode_addr_info,
+    combine_tpap_assignments,
     encode_addr_req,
     encode_get_addr,
-    parse_addr_info,
+    encode_tpap_reply_ipv4,
+    encode_tpap_reply_ipv6,
+    merge_tpap_ipv4,
+    merge_tpap_ipv6,
+    parse_tpap_reply_ipv4,
+    parse_tpap_reply_ipv6,
 )
 from tcppeer.config import ConfigurationError, ServerConfig
 from tcppeer.auth import authentication_proof, proof_matches
 from tcppeer.dns import discover_upstream_dns
 from tcppeer.exit_node import ExitNodeFirewall
 from tcppeer.packet import (
+    PD_MULTICAST_IID,
     PdMulticastDeduper,
     build_tcp_reset,
     build_tcp_reset_for_flow,
@@ -250,8 +258,11 @@ class Server:
         self._assigned_peer_ipv4: dict[str, ipaddress.IPv4Address] = {}
         self._assigned_peer_iid6: dict[str, int] = {}
         saved_v4_prefixes = self.store.peer_ipv4_prefixes()
+        allpeers_iid = int.from_bytes(PD_MULTICAST_IID, "big")
         for saved_peer_id, (saved_v4, saved_iid6) in self.store.peer_addresses().items():
             if saved_iid6 is not None:
+                if saved_iid6 == allpeers_iid:
+                    saved_iid6 = self._random_ipv6_iid(set(self._assigned_peer_iid6.values()))
                 self._assigned_peer_iid6[saved_peer_id] = saved_iid6
             if saved_v4:
                 try:
@@ -276,6 +287,9 @@ class Server:
                         ipv6_str,
                         ipv4_prefix=self.config.ipv4_subnet.prefixlen,
                     )
+        self._config_path: Path | None = None
+        self._secondary_pending_v4: Ipv4AddressAssignment | None = None
+        self._secondary_pending_v6: Ipv6AddressAssignment | None = None
         self.tun = TunDevice(config.tun_name, config.mtu)
         self.direct_writers: dict[str, object] = {}
         self._overlay_peer_index: dict[bytes, str] = {}
@@ -388,6 +402,7 @@ class Server:
                 asyncio.create_task(self._pd_loop(), name="prefix-delegation"),
                 asyncio.create_task(self._address_change_loop(), name="address-change"),
                 asyncio.create_task(self._endpoint_mapping_loop(), name="endpoint-mapping"),
+                asyncio.create_task(self._config_reload_loop(), name="config-reload"),
                 asyncio.create_task(self._exit_node_address_refresh_loop(), name="exit-node-addr-refresh"),
             }
             done, pending = await asyncio.wait(self._tasks, return_when=asyncio.FIRST_EXCEPTION)
@@ -938,8 +953,27 @@ class Server:
             return
         if peer_id is not None and peer_id != self._primary_exit_peer_id:
             return
-        assignment = parse_addr_info(control)
         old_assignment = self._secondary_exit_assignment
+        if control.command == "TPAP-REPLY-IPV4":
+            v4 = parse_tpap_reply_ipv4(control)
+            self._secondary_pending_v4 = v4
+            if old_assignment is not None:
+                assignment = merge_tpap_ipv4(old_assignment, v4)
+            elif self._secondary_pending_v6 is not None:
+                assignment = combine_tpap_assignments(v4, self._secondary_pending_v6)
+            else:
+                return
+        elif control.command == "TPAP-REPLY-IPV6":
+            v6 = parse_tpap_reply_ipv6(control)
+            self._secondary_pending_v6 = v6
+            if old_assignment is not None:
+                assignment = merge_tpap_ipv6(old_assignment, v6)
+            elif self._secondary_pending_v4 is not None:
+                assignment = combine_tpap_assignments(self._secondary_pending_v4, v6)
+            else:
+                return
+        else:
+            return
         if assignment == old_assignment:
             return
         if old_assignment is not None:
@@ -984,11 +1018,20 @@ class Server:
             if writer is None or writer.is_closing():
                 continue
             try:
-                msg = encode_get_addr(self.config.peer_id) if self._secondary_exit_assigned else encode_addr_req(self.config.peer_id)
+                sec = self._secondary_exit_assignment
+                msg = (
+                    encode_get_addr(
+                        self.config.peer_id,
+                        current_ipv4=f"{sec.ipv4}/{sec.ipv4_prefix}" if sec is not None else None,
+                        current_ipv6=f"{sec.ipv6}/{sec.ipv6_prefix}" if sec is not None else None,
+                    )
+                    if self._secondary_exit_assigned
+                    else encode_addr_req(self.config.peer_id)
+                )
                 writer.write(msg)
                 await writer.drain()
             except (ConnectionError, OSError):
-                LOG.debug("Failed to send 30s Exit-Node GET-ADDR to %s", primary_id, exc_info=True)
+                LOG.debug("Failed to send 30s Exit-Node TPAP refresh to %s", primary_id, exc_info=True)
 
     def _remove_deleted_peer(self, peer_id: str, *, reload_index: bool = True) -> None:
         self.store.delete_client(peer_id)
@@ -1735,15 +1778,21 @@ class Server:
                 future.set_result(timestamp_ns)
 
         async def handle_addr_control(control: ControlMessage) -> None:
-            if control.command == "ADDR-INFO":
+            if control.command in {"TPAP-REPLY-IPV4", "TPAP-REPLY-IPV6"}:
                 handler = getattr(self, "_handle_addr_info", None)
                 if handler is not None:
                     await handler(control, peer_id=peer_id)
                 return
-            if control.command not in {"REQ-ADDR", "GET-ADDR"}:
+            if control.command not in {"TPAP-GET-IPV4", "TPAP-GET-IPV6"}:
                 return
             assignment = self._assignment_for_peer(peer_id)
-            response = encode_addr_info(assignment)
+            mode = (control.get("Mode") or "initial").strip().lower()
+            reason = "refresh" if mode == "refresh" else "initial"
+            response = (
+                encode_tpap_reply_ipv4(assignment, reason=reason)
+                if control.command == "TPAP-GET-IPV4"
+                else encode_tpap_reply_ipv6(assignment, reason=reason)
+            )
             writer.write(response)
             await writer.drain()
             self._add_bytes(peer_id, "tx_bytes", len(response))
@@ -2675,15 +2724,118 @@ class Server:
         await self._announce_overlay_update()
         await self._broadcast_addr_info()
 
-    async def _broadcast_addr_info(self) -> None:
-        """Push updated TPCP ADDR-INFO to connected peers and refresh offline addresses in addresses.tpsf."""
+    async def _config_reload_loop(self) -> None:
+        while True:
+            await asyncio.sleep(15)
+            await self._reload_config_once()
+
+    async def _reload_config_once(self) -> None:
+        config_path = getattr(self, "_config_path", None)
+        if config_path is None:
+            return
+        try:
+            new_config = ServerConfig.from_file(config_path)
+        except (OSError, ConfigurationError) as exc:
+            LOG.warning("Config reload failed for %s: %s", config_path, exc)
+            return
+        old_config = self.config
+        ipv4_changed = (
+            new_config.ipv4_subnet != old_config.ipv4_subnet
+            or new_config.server_ipv4 != old_config.server_ipv4
+            or new_config.pool_start != old_config.pool_start
+            or new_config.pool_end != old_config.pool_end
+        )
+        ipv6_fallback_changed = (
+            not self._pd_active
+            and (
+                new_config.ipv6_prefix != old_config.ipv6_prefix
+                or new_config.server_ipv6 != old_config.server_ipv6
+            )
+        )
+        policy_changed = (
+            new_config.exit_node_enabled != old_config.exit_node_enabled
+            or new_config.nat44 != old_config.nat44
+            or new_config.nat66 != old_config.nat66
+            or new_config.software_flow_offload != old_config.software_flow_offload
+            or new_config.dns != old_config.dns
+        )
+        if not (ipv4_changed or ipv6_fallback_changed or policy_changed):
+            return
+
+        self.config = new_config
+        self.dns = new_config.dns or discover_upstream_dns({new_config.tun_name})
+        if ipv4_changed:
+            old_v4_prefix = old_config.ipv4_subnet.prefixlen
+            old_server_v4 = self._active_server_ipv4
+            self._active_server_ipv4 = new_config.server_ipv4
+            if old_server_v4 != new_config.server_ipv4 or old_v4_prefix != new_config.ipv4_subnet.prefixlen:
+                self.tun.remove_address(str(old_server_v4), old_v4_prefix)
+            new_assigned_v4: dict[str, ipaddress.IPv4Address] = {}
+            for pid, existing_v4 in list(self._assigned_peer_ipv4.items()):
+                new_v4 = self._remap_or_allocate_ipv4(
+                    existing_v4,
+                    set(new_assigned_v4.values()),
+                    old_prefixlen=old_v4_prefix,
+                )
+                new_assigned_v4[pid] = new_v4
+            self._assigned_peer_ipv4 = new_assigned_v4
+            self.exit_node.config = new_config
+
+        if ipv6_fallback_changed:
+            old_server_v6 = self._active_server_ipv6
+            old_v6_prefix = self._active_ipv6_prefix.prefixlen
+            self._active_ipv6_prefix = new_config.ipv6_prefix
+            self._active_server_ipv6 = new_config.server_ipv6
+            self.tun.remove_address(str(old_server_v6), old_v6_prefix)
+            self.exit_node.ipv6_overlay_prefix = new_config.ipv6_prefix
+            self.exit_node.ipv6_overlay_address = self._active_server_ipv6
+
+        if ipv4_changed or ipv6_fallback_changed:
+            self.tun.configure(
+                str(self._active_server_ipv4),
+                new_config.ipv4_subnet.prefixlen,
+                str(self._active_server_ipv6),
+                self._active_ipv6_prefix.prefixlen,
+            )
+
+        if policy_changed or ipv4_changed or ipv6_fallback_changed:
+            self.exit_node.config = new_config
+            self.exit_node.nat66_enabled = False if self._pd_active else new_config.nat66
+            self.exit_node.apply()
+            await self._announce_overlay_update()
+            await self._broadcast_addr_info(
+                send_v4=ipv4_changed or policy_changed,
+                send_v6=ipv6_fallback_changed or policy_changed,
+                reason="block-change",
+            )
+            LOG.info("Applied updated server config from %s", config_path)
+
+    async def _broadcast_addr_info(
+        self,
+        *,
+        send_v4: bool = True,
+        send_v6: bool = True,
+        reason: str = "block-change",
+    ) -> None:
+        """Push updated TPAP responses to connected peers and refresh offline addresses in addresses.tpsf."""
         for peer_id in list(self._assigned_peer_iid6.keys()):
             if peer_id not in self.direct_writers:
                 self._assignment_for_peer(peer_id)
         for peer_id, writer in list(self.direct_writers.items()):
             assignment = self._assignment_for_peer(peer_id)
-            self.store.set_peer_address(peer_id, str(assignment.ipv4), str(assignment.ipv6))
-            response = encode_addr_info(assignment)
+            self.store.set_peer_address(
+                peer_id,
+                str(assignment.ipv4),
+                str(assignment.ipv6),
+                ipv4_prefix=self.config.ipv4_subnet.prefixlen,
+            )
+            response = b""
+            if send_v4:
+                response += encode_tpap_reply_ipv4(assignment, reason=reason)
+            if send_v6:
+                response += encode_tpap_reply_ipv6(assignment, reason=reason)
+            if not response:
+                continue
             try:
                 writer.write(response)
                 await writer.drain()
@@ -2694,7 +2846,7 @@ class Server:
                     overlay_ipv6=str(assignment.ipv6),
                 )
             except (ConnectionError, OSError):
-                LOG.debug("ADDR-INFO broadcast failed for peer %s", peer_id, exc_info=True)
+                LOG.debug("TPAP broadcast failed for peer %s", peer_id, exc_info=True)
         self._load_overlay_peer_index()
 
     async def _announce_overlay_update(self) -> None:
@@ -2716,10 +2868,11 @@ class Server:
 
     @staticmethod
     def _random_ipv6_iid(used: set[int]) -> int:
+        allpeers_iid = int.from_bytes(PD_MULTICAST_IID, "big")
         while True:
             hextets = [secrets.randbelow(0xFFFF) + 1 for _ in range(4)]
             iid = (hextets[0] << 48) | (hextets[1] << 32) | (hextets[2] << 16) | hextets[3]
-            if ((iid >> 24) & 0xFFFF) != 0xFFFE and iid not in {0, 1} and iid not in used:
+            if ((iid >> 24) & 0xFFFF) != 0xFFFE and iid not in {0, 1, allpeers_iid} and iid not in used:
                 return iid
 
     def _is_valid_peer_ipv4(
@@ -2821,7 +2974,9 @@ def main() -> None:
         raise SystemExit(f"Configuration error: {exc}") from exc
     logging.basicConfig(level=config.log_level, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     try:
-        asyncio.run(Server(config).run())
+        server = Server(config)
+        server._config_path = Path(args.config)
+        asyncio.run(server.run())
     except KeyboardInterrupt:
         LOG.info("Server stopped")
 

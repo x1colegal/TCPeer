@@ -134,11 +134,12 @@ class TcpPeerProtocolTest {
     }
 
     @Test
-    fun addrReqAndGetAddrAreTpcpControlFrames() {
+    fun tpapGetAreTpcpControlFrames() {
         val req = AddressNegotiation.encodeAddrReq("s24").toString(Charsets.US_ASCII)
         val get = AddressNegotiation.encodeGetAddr("s24").toString(Charsets.US_ASCII)
-        assertTrue(req.startsWith("TPCP/2 REQ-ADDR\r\n"))
-        assertTrue(get.startsWith("TPCP/2 GET-ADDR\r\n"))
+        assertTrue(req.contains("TPCP/2 TPAP-GET-IPV4\r\n"))
+        assertTrue(req.contains("TPCP/2 TPAP-GET-IPV6\r\n"))
+        assertTrue(get.contains("Mode: refresh\r\n"))
     }
 
     @Test

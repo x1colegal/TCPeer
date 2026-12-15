@@ -352,9 +352,6 @@ class TcpPeerVpnService : VpnService() {
         connectionJob = serviceScope.launch {
             try {
                 val config = ConfigurationStore(this@TcpPeerVpnService).load().also { it.validate() }
-                if (config.blockVpnBypass && config.useExitNode && tunnel == null) {
-                    ensureLockdownTunnel(generation, config)
-                }
                 runConnection(config, generation)
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -2400,6 +2397,11 @@ class TcpPeerVpnService : VpnService() {
     @Volatile
     private var activePeerOutputs: Map<String, java.io.OutputStream> = emptyMap()
 
+    private val secondaryPendingV4 =
+        ConcurrentHashMap<String, com.tcppeer.android.protocol.Ipv4AddressAssignment>()
+    private val secondaryPendingV6 =
+        ConcurrentHashMap<String, com.tcppeer.android.protocol.Ipv6AddressAssignment>()
+
     private fun isSecondaryExitNode(peerId: String): Boolean =
         peerId != activeVpnConfig?.targetPeerId &&
             TcpPeerRuntime.state.value.devices.any { it.peerId == peerId && it.role == "Exit-Node" }
@@ -2409,8 +2411,13 @@ class TcpPeerVpnService : VpnService() {
         if (!isSecondaryExitNode(peerId)) return null
         return serviceScope.launch(Dispatchers.IO) {
             try {
-                val initial = if (secondaryAddressAssignments.containsKey(peerId)) {
-                    AddressNegotiation.encodeGetAddr(config.peerId)
+                val existing = secondaryAddressAssignments[peerId]
+                val initial = if (existing != null) {
+                    AddressNegotiation.encodeGetAddr(
+                        config.peerId,
+                        currentIpv4 = "${existing.ipv4.hostAddress}/${existing.ipv4PrefixLength}",
+                        currentIpv6 = "${existing.ipv6.hostAddress}/${existing.ipv6PrefixLength}",
+                    )
                 } else {
                     AddressNegotiation.encodeAddrReq(config.peerId)
                 }
@@ -2420,22 +2427,52 @@ class TcpPeerVpnService : VpnService() {
                 }
                 while (true) {
                     delay(30_000)
+                    val cur = secondaryAddressAssignments[peerId]
                     synchronized(output) {
-                        output.write(AddressNegotiation.encodeGetAddr(config.peerId))
+                        output.write(
+                            AddressNegotiation.encodeGetAddr(
+                                config.peerId,
+                                currentIpv4 = cur?.let { "${it.ipv4.hostAddress}/${it.ipv4PrefixLength}" },
+                                currentIpv6 = cur?.let { "${it.ipv6.hostAddress}/${it.ipv6PrefixLength}" },
+                            ),
+                        )
                         output.flush()
                     }
                 }
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
-                Log.d(TAG, "Secondary Exit-Node TPCP refresh ended for $peerId", error)
+                Log.d(TAG, "Secondary Exit-Node TPAP refresh ended for $peerId", error)
             }
         }
     }
 
     private fun handleSecondaryAddrControl(peerId: String, message: ControlMessage) {
-        if (message.command != "ADDR-INFO" || !isSecondaryExitNode(peerId)) return
-        val updated = AddressNegotiation.parseAddrInfo(message)
-        if (secondaryAddressAssignments[peerId] == updated) return
+        if (!isSecondaryExitNode(peerId)) return
+        val existing = secondaryAddressAssignments[peerId]
+        val updated = when (message.command) {
+            "TPAP-REPLY-IPV4" -> {
+                val v4 = AddressNegotiation.parseTpapReplyIpv4(message)
+                secondaryPendingV4[peerId] = v4
+                if (existing != null) {
+                    AddressNegotiation.mergeTpapIpv4(existing, v4)
+                } else {
+                    val v6 = secondaryPendingV6[peerId] ?: return
+                    AddressNegotiation.combineTpapAssignments(v4, v6)
+                }
+            }
+            "TPAP-REPLY-IPV6" -> {
+                val v6 = AddressNegotiation.parseTpapReplyIpv6(message)
+                secondaryPendingV6[peerId] = v6
+                if (existing != null) {
+                    AddressNegotiation.mergeTpapIpv6(existing, v6)
+                } else {
+                    val v4 = secondaryPendingV4[peerId] ?: return
+                    AddressNegotiation.combineTpapAssignments(v4, v6)
+                }
+            }
+            else -> return
+        }
+        if (existing == updated) return
         val config = activeVpnConfig ?: return
         val primary = currentAddressAssignment ?: return
         val tunSink = activeTunPacketSink ?: return
@@ -2468,22 +2505,28 @@ class TcpPeerVpnService : VpnService() {
     ): com.tcppeer.android.protocol.PeerAddressAssignment {
         output.write(AddressNegotiation.encodeAddrReq(config.peerId))
         output.flush()
-        var assignment: com.tcppeer.android.protocol.PeerAddressAssignment? = null
+        var pendingV4: com.tcppeer.android.protocol.Ipv4AddressAssignment? = null
+        var pendingV6: com.tcppeer.android.protocol.Ipv6AddressAssignment? = null
         val deadlineNanos = System.nanoTime() + 15_000_000_000L
         while (System.nanoTime() < deadlineNanos) {
             TcpPeerProtocol.readData(
                 input,
                 output,
                 addrControl = { message ->
-                    if (message.command == "ADDR-INFO") {
-                        assignment = AddressNegotiation.parseAddrInfo(message)
+                    when (message.command) {
+                        "TPAP-REPLY-IPV4" -> pendingV4 = AddressNegotiation.parseTpapReplyIpv4(message)
+                        "TPAP-REPLY-IPV6" -> pendingV6 = AddressNegotiation.parseTpapReplyIpv6(message)
                     }
                 },
                 returnOnAddrControl = true,
             )
-            if (assignment != null) return assignment!!
+            val v4 = pendingV4
+            val v6 = pendingV6
+            if (v4 != null && v6 != null) {
+                return AddressNegotiation.combineTpapAssignments(v4, v6)
+            }
         }
-        throw ProtocolException("Address negotiation timed out waiting for ADDR-INFO")
+        throw ProtocolException("Address negotiation timed out waiting for TPAP-REPLY-IPv4 and TPAP-REPLY-IPv6")
     }
 
     private fun establishTunnel(
@@ -2542,32 +2585,6 @@ class TcpPeerVpnService : VpnService() {
             assignment.dns.distinctBy { it.hostAddress }.forEach(builder::addDnsServer)
         }
         return builder.establish()
-    }
-
-    private fun ensureLockdownTunnel(generation: Long, config: VpnConfiguration) {
-        val dummyV4 = InetAddress.getByName("10.255.255.2") as Inet4Address
-        val dummyV6 = InetAddress.getByName("fd00:ffff::2") as Inet6Address
-        val builder = Builder()
-            .setSession("TCPeer (Lockdown)")
-            .setMtu(config.mtu)
-            .setBlocking(true)
-            .addAddress(dummyV4, 32)
-            .addAddress(dummyV6, 128)
-        preserveLocalNetworkAccess(builder, dummyV4, dummyV6, useExitNode = true)
-        excludeAndroidAuto(builder)
-        runCatching { builder.addDisallowedApplication(packageName) }
-        val descriptor = builder.establish() ?: return
-        val streams = runCatching { publishTunnel(generation, descriptor) }.getOrNull() ?: return
-        serviceScope.launch(Dispatchers.IO) {
-            val buffer = ByteArray(4096)
-            runCatching {
-                while (true) {
-                    val read = streams.input.read(buffer)
-                    if (read < 0) break
-                }
-            }
-        }
-        Log.i(TAG, "Established lockdown VPN tunnel (LAN allowed, non-LAN leaks blocked)")
     }
 
     private fun excludeAndroidAuto(builder: Builder) {
@@ -2850,14 +2867,21 @@ class TcpPeerVpnService : VpnService() {
             try {
                 while (true) {
                     delay(30_000)
+                    val cur = currentAddressAssignment
                     synchronized(directOutput) {
-                        directOutput.write(AddressNegotiation.encodeGetAddr(config.peerId))
+                        directOutput.write(
+                            AddressNegotiation.encodeGetAddr(
+                                config.peerId,
+                                currentIpv4 = cur?.let { "${it.ipv4.hostAddress}/${it.ipv4PrefixLength}" },
+                                currentIpv6 = cur?.let { "${it.ipv6.hostAddress}/${it.ipv6PrefixLength}" },
+                            ),
+                        )
                         directOutput.flush()
                     }
                 }
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
-                Log.w(TAG, "30s GET-ADDR refresh failed; closing direct socket", error)
+                Log.w(TAG, "30s TPAP refresh failed; closing direct socket", error)
                 closeQuietly(directSocket)
             }
         }
@@ -2873,9 +2897,23 @@ class TcpPeerVpnService : VpnService() {
                     { lastDataPlaneRx.set(System.nanoTime()) },
                     { lastDataPlanePong.set(System.nanoTime()) },
                     addrControl = { message ->
-                        if (message.command == "ADDR-INFO") {
-                            val updated = AddressNegotiation.parseAddrInfo(message)
-                            if (updated != currentAddressAssignment) {
+                        val cur = currentAddressAssignment
+                        val updated = if (cur != null) {
+                            when (message.command) {
+                                "TPAP-REPLY-IPV4" -> AddressNegotiation.mergeTpapIpv4(
+                                    cur,
+                                    AddressNegotiation.parseTpapReplyIpv4(message),
+                                )
+                                "TPAP-REPLY-IPV6" -> AddressNegotiation.mergeTpapIpv6(
+                                    cur,
+                                    AddressNegotiation.parseTpapReplyIpv6(message),
+                                )
+                                else -> null
+                            }
+                        } else {
+                            null
+                        }
+                        if (updated != null && updated != currentAddressAssignment) {
                                 val newDescriptor = establishTunnel(config, updated)
                                 if (newDescriptor != null) {
                                     val newStreams = publishTunnel(generation, newDescriptor)
@@ -2910,7 +2948,6 @@ class TcpPeerVpnService : VpnService() {
                                             "IPv6=${updated.ipv6.hostAddress}/${updated.ipv6PrefixLength}",
                                     )
                                 }
-                            }
                         }
                     },
                 ) { command, identifier, timestamp ->

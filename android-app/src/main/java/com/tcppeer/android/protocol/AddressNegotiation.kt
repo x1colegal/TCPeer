@@ -4,6 +4,23 @@ import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
 
+data class Ipv4AddressAssignment(
+    val ipv4: Inet4Address,
+    val ipv4PrefixLength: Int,
+    val ipv4Gateway: Inet4Address,
+    val dnsIpv4: List<Inet4Address>,
+    val defaultRoute: Boolean,
+)
+
+data class Ipv6AddressAssignment(
+    val ipv6: Inet6Address,
+    val ipv6PrefixLength: Int,
+    val ipv6Gateway: Inet6Address,
+    val ipv6Prefix: Inet6Address,
+    val dnsIpv6: List<Inet6Address>,
+    val defaultRoute: Boolean,
+)
+
 data class PeerAddressAssignment(
     val ipv4: Inet4Address,
     val ipv4PrefixLength: Int,
@@ -20,45 +37,135 @@ data class PeerAddressAssignment(
 }
 
 object AddressNegotiation {
+    const val TPAP_PROTOCOL_VERSION = "TPAP/1"
+
+    fun encodeTpapGetIpv4(
+        peerId: String,
+        mode: String = "initial",
+        currentIpv4: String? = null,
+    ): ByteArray {
+        val fields = linkedMapOf(
+            "Protocol" to TPAP_PROTOCOL_VERSION,
+            "Peer-ID" to peerId,
+            "Mode" to mode,
+        )
+        if (!currentIpv4.isNullOrBlank()) {
+            fields["Current-IPv4"] = currentIpv4
+        }
+        return ControlMessage("TPAP-GET-IPV4", fields).encode()
+    }
+
+    fun encodeTpapGetIpv6(
+        peerId: String,
+        mode: String = "initial",
+        currentIpv6: String? = null,
+    ): ByteArray {
+        val fields = linkedMapOf(
+            "Protocol" to TPAP_PROTOCOL_VERSION,
+            "Peer-ID" to peerId,
+            "Mode" to mode,
+        )
+        if (!currentIpv6.isNullOrBlank()) {
+            fields["Current-IPv6"] = currentIpv6
+        }
+        return ControlMessage("TPAP-GET-IPV6", fields).encode()
+    }
+
     fun encodeAddrReq(peerId: String): ByteArray =
-        ControlMessage("REQ-ADDR", mapOf("Peer-ID" to peerId)).encode()
+        encodeTpapGetIpv4(peerId, mode = "initial") + encodeTpapGetIpv6(peerId, mode = "initial")
 
-    fun encodeGetAddr(peerId: String): ByteArray =
-        ControlMessage("GET-ADDR", mapOf("Peer-ID" to peerId)).encode()
+    fun encodeGetAddr(
+        peerId: String,
+        currentIpv4: String? = null,
+        currentIpv6: String? = null,
+    ): ByteArray =
+        encodeTpapGetIpv4(peerId, mode = "refresh", currentIpv4 = currentIpv4) +
+            encodeTpapGetIpv6(peerId, mode = "refresh", currentIpv6 = currentIpv6)
 
-    fun parseAddrInfo(message: ControlMessage): PeerAddressAssignment {
-        if (message.command != "ADDR-INFO") {
-            throw ProtocolException("Expected ADDR-INFO, got ${message.command}")
+    fun parseTpapReplyIpv4(message: ControlMessage): Ipv4AddressAssignment {
+        if (message.command != "TPAP-REPLY-IPV4") {
+            throw ProtocolException("Expected TPAP-REPLY-IPV4, got ${message.command}")
         }
         val (ipv4, ipv4PrefixLength) = parseIpv4Cidr(message.field("IPv4"))
         val ipv4Gateway = parseIpv4(message.field("IPv4-Gateway"), "IPv4-Gateway")
+        val dnsIpv4 = parseCsvAddresses(message.field("DNS-IPv4")).map {
+            it as? Inet4Address ?: throw ProtocolException("Expected IPv4 DNS address")
+        }
+        val defaultRoute = (message.field("Default-Route") ?: "yes")
+            .trim()
+            .lowercase() in setOf("yes", "true", "1")
+        return Ipv4AddressAssignment(
+            ipv4 = ipv4,
+            ipv4PrefixLength = ipv4PrefixLength,
+            ipv4Gateway = ipv4Gateway,
+            dnsIpv4 = dnsIpv4,
+            defaultRoute = defaultRoute,
+        )
+    }
+
+    fun parseTpapReplyIpv6(message: ControlMessage): Ipv6AddressAssignment {
+        if (message.command != "TPAP-REPLY-IPV6") {
+            throw ProtocolException("Expected TPAP-REPLY-IPV6, got ${message.command}")
+        }
         val (ipv6, ipv6PrefixLength) = parseIpv6Cidr(message.field("IPv6"))
         val ipv6Gateway = parseIpv6(message.field("IPv6-Gateway"), "IPv6-Gateway")
         val ipv6Prefix = message.field("IPv6-Prefix")?.let { raw ->
             parseIpv6Cidr(raw).first
         } ?: networkPrefix6(ipv6, ipv6PrefixLength)
-        val dnsIpv4 = parseCsvAddresses(message.field("DNS-IPv4")).map {
-            it as? Inet4Address ?: throw ProtocolException("Expected IPv4 DNS address")
-        }
         val dnsIpv6 = parseCsvAddresses(message.field("DNS-IPv6")).map {
             it as? Inet6Address ?: throw ProtocolException("Expected IPv6 DNS address")
         }
         val defaultRoute = (message.field("Default-Route") ?: "yes")
             .trim()
             .lowercase() in setOf("yes", "true", "1")
-        return PeerAddressAssignment(
-            ipv4 = ipv4,
-            ipv4PrefixLength = ipv4PrefixLength,
-            ipv4Gateway = ipv4Gateway,
+        return Ipv6AddressAssignment(
             ipv6 = ipv6,
             ipv6PrefixLength = ipv6PrefixLength,
             ipv6Gateway = ipv6Gateway,
             ipv6Prefix = ipv6Prefix,
-            dnsIpv4 = dnsIpv4,
             dnsIpv6 = dnsIpv6,
             defaultRoute = defaultRoute,
         )
     }
+
+    fun combineTpapAssignments(
+        v4: Ipv4AddressAssignment,
+        v6: Ipv6AddressAssignment,
+    ): PeerAddressAssignment = PeerAddressAssignment(
+        ipv4 = v4.ipv4,
+        ipv4PrefixLength = v4.ipv4PrefixLength,
+        ipv4Gateway = v4.ipv4Gateway,
+        ipv6 = v6.ipv6,
+        ipv6PrefixLength = v6.ipv6PrefixLength,
+        ipv6Gateway = v6.ipv6Gateway,
+        ipv6Prefix = v6.ipv6Prefix,
+        dnsIpv4 = v4.dnsIpv4,
+        dnsIpv6 = v6.dnsIpv6,
+        defaultRoute = v4.defaultRoute && v6.defaultRoute,
+    )
+
+    fun mergeTpapIpv4(
+        existing: PeerAddressAssignment,
+        v4: Ipv4AddressAssignment,
+    ): PeerAddressAssignment = existing.copy(
+        ipv4 = v4.ipv4,
+        ipv4PrefixLength = v4.ipv4PrefixLength,
+        ipv4Gateway = v4.ipv4Gateway,
+        dnsIpv4 = v4.dnsIpv4,
+        defaultRoute = v4.defaultRoute,
+    )
+
+    fun mergeTpapIpv6(
+        existing: PeerAddressAssignment,
+        v6: Ipv6AddressAssignment,
+    ): PeerAddressAssignment = existing.copy(
+        ipv6 = v6.ipv6,
+        ipv6PrefixLength = v6.ipv6PrefixLength,
+        ipv6Gateway = v6.ipv6Gateway,
+        ipv6Prefix = v6.ipv6Prefix,
+        dnsIpv6 = v6.dnsIpv6,
+        defaultRoute = v6.defaultRoute,
+    )
 
     private fun parseIpv4(raw: String?, fieldName: String): Inet4Address {
         val text = raw?.trim().orEmpty()

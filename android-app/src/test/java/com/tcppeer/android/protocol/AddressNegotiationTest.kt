@@ -10,22 +10,35 @@ import org.junit.Test
 
 class AddressNegotiationTest {
     @Test
-    fun parsesTpcpAddrInfoAndDetectsOutOfSubnetIpv6() {
-        val msg = ControlMessage(
-            "ADDR-INFO",
+    fun parsesTpapRepliesAndDetectsOutOfSubnetIpv6() {
+        val msgV4 = ControlMessage(
+            "TPAP-REPLY-IPV4",
             mapOf(
+                "Protocol" to "TPAP/1",
+                "Reason" to "initial",
                 "IPv4" to "10.50.0.42/24",
                 "IPv4-Gateway" to "10.50.0.1",
+                "DNS-IPv4" to "1.1.1.1",
+                "Default-Route" to "yes",
+            ),
+        )
+        val msgV6 = ControlMessage(
+            "TPAP-REPLY-IPV6",
+            mapOf(
+                "Protocol" to "TPAP/1",
+                "Reason" to "initial",
                 "IPv6" to "2001:f00d:beef:7f00:1234:5678:9abc:def0/64",
                 "IPv6-Gateway" to "2001:f00d:beef:7f00::1",
                 "IPv6-Prefix" to "2001:f00d:beef:7f00::/64",
-                "DNS-IPv4" to "1.1.1.1",
                 "DNS-IPv6" to "2606:4700:4700::1111",
                 "Default-Route" to "yes",
             ),
         )
 
-        val assignment = AddressNegotiation.parseAddrInfo(msg)
+        val assignment = AddressNegotiation.combineTpapAssignments(
+            AddressNegotiation.parseTpapReplyIpv4(msgV4),
+            AddressNegotiation.parseTpapReplyIpv6(msgV6),
+        )
         assertEquals("10.50.0.42", assignment.ipv4.hostAddress)
         assertEquals(24, assignment.ipv4PrefixLength)
         assertEquals("2001:f00d:beef:7f00:1234:5678:9abc:def0", assignment.ipv6.hostAddress)
@@ -39,38 +52,63 @@ class AddressNegotiationTest {
     }
 
     @Test
-    fun encodesAddrReqAndGetAddrFrames() {
+    fun encodesTpapGetFrames() {
         val req = AddressNegotiation.encodeAddrReq("phone-1").toString(Charsets.US_ASCII)
-        val refresh = AddressNegotiation.encodeGetAddr("phone-1").toString(Charsets.US_ASCII)
-        assertTrue(req.startsWith("TPCP/2 REQ-ADDR\r\n"))
+        val refresh = AddressNegotiation.encodeGetAddr("phone-1", "10.50.0.42/24", "2001:db8::42/64")
+            .toString(Charsets.US_ASCII)
+        assertTrue(req.contains("TPCP/2 TPAP-GET-IPV4\r\n"))
+        assertTrue(req.contains("TPCP/2 TPAP-GET-IPV6\r\n"))
+        assertTrue(req.contains("Protocol: TPAP/1\r\n"))
         assertTrue(req.contains("Peer-ID: phone-1\r\n"))
-        assertTrue(refresh.startsWith("TPCP/2 GET-ADDR\r\n"))
+        assertTrue(req.contains("Mode: initial\r\n"))
+        assertTrue(refresh.contains("Mode: refresh\r\n"))
+        assertTrue(refresh.contains("Current-IPv4: 10.50.0.42/24\r\n"))
         assertFalse(req == refresh)
     }
 
     @Test
     fun mergesSecondaryExitNodeAddressesWithoutDeletingOrDuplicatingPrimary() {
-        val primary = AddressNegotiation.parseAddrInfo(
-            ControlMessage(
-                "ADDR-INFO",
-                mapOf(
-                    "IPv4" to "10.50.0.10/24",
-                    "IPv4-Gateway" to "10.50.0.1",
-                    "IPv6" to "2001:f00d:beef:7f00::10/64",
-                    "IPv6-Gateway" to "2001:f00d:beef:7f00::1",
-                    "Default-Route" to "yes",
+        val primary = AddressNegotiation.combineTpapAssignments(
+            AddressNegotiation.parseTpapReplyIpv4(
+                ControlMessage(
+                    "TPAP-REPLY-IPV4",
+                    mapOf(
+                        "IPv4" to "10.50.0.10/24",
+                        "IPv4-Gateway" to "10.50.0.1",
+                        "Default-Route" to "yes",
+                    ),
+                ),
+            ),
+            AddressNegotiation.parseTpapReplyIpv6(
+                ControlMessage(
+                    "TPAP-REPLY-IPV6",
+                    mapOf(
+                        "IPv6" to "2001:f00d:beef:7f00::10/64",
+                        "IPv6-Gateway" to "2001:f00d:beef:7f00::1",
+                        "Default-Route" to "yes",
+                    ),
                 ),
             ),
         )
-        val secondary = AddressNegotiation.parseAddrInfo(
-            ControlMessage(
-                "ADDR-INFO",
-                mapOf(
-                    "IPv4" to "10.60.0.22/24",
-                    "IPv4-Gateway" to "10.60.0.1",
-                    "IPv6" to "2001:db8:2::22/64",
-                    "IPv6-Gateway" to "2001:db8:2::1",
-                    "Default-Route" to "yes",
+        val secondary = AddressNegotiation.combineTpapAssignments(
+            AddressNegotiation.parseTpapReplyIpv4(
+                ControlMessage(
+                    "TPAP-REPLY-IPV4",
+                    mapOf(
+                        "IPv4" to "10.60.0.22/24",
+                        "IPv4-Gateway" to "10.60.0.1",
+                        "Default-Route" to "yes",
+                    ),
+                ),
+            ),
+            AddressNegotiation.parseTpapReplyIpv6(
+                ControlMessage(
+                    "TPAP-REPLY-IPV6",
+                    mapOf(
+                        "IPv6" to "2001:db8:2::22/64",
+                        "IPv6-Gateway" to "2001:db8:2::1",
+                        "Default-Route" to "yes",
+                    ),
                 ),
             ),
         )

@@ -2,10 +2,18 @@
 
 All notable changes to TCPeer are documented in this file.
 
+## [1.0-beta.132] - 2026-12-15
+
+### Changed
+- Replace `REQ-ADDR` / `GET-ADDR` / `ADDR-INFO` with **TPAP/1** (TCPeer Address Protocol) over TPCP/2 using separate IPv4/IPv6 messages (`TPAP-GET-IPv4`, `TPAP-GET-IPv6`, `TPAP-REPLY-IPv4`, `TPAP-REPLY-IPv6`) with `Protocol: TPAP/1`, `Mode: initial | refresh`, `Current-IPv4` / `Current-IPv6`, and `Reason: initial | refresh | block-change` across Python and Android.
+- Reload `server.toml` and `client.toml` every 15s on Linux so config changes apply immediately and push `TPAP-REPLY-IPv4` / `TPAP-REPLY-IPv6` (`Reason: block-change`) without restarting services.
+- Exclude the `allpeers` IPv6 Host ID (`::616c:6c70:6565:7273`) from `_random_ipv6_iid` in `server.py`.
+- Remove the temporary lockdown TUN from `TcpPeerVpnService.kt`, keeping `Block VPN Bypass` (`allowBypass()` disabled when active) with direct local network access preserved.
+
 ## [1.0-beta.131] - 2026-12-15
 
 ### Added
-- Add **Block VPN Bypass** option (enabled by default, with toggle in Settings) in Android (`VpnConfiguration.kt`, `MainActivity.kt`, `TcpPeerVpnService.kt`): enforces strict no-bypass VPN routing without using Android's native "Block connections without VPN" setting and maintains a lockdown TUN during startup/reconnects so non-LAN traffic cannot leak, while preserving direct local network access.
+- Add **Block VPN Bypass** option (enabled by default, with toggle in Settings) in Android (`VpnConfiguration.kt`, `MainActivity.kt`, `TcpPeerVpnService.kt`): disables `allowBypass()` on the `VpnService.Builder` without using Android's native "Block connections without VPN" setting, while preserving direct local network access.
 
 ## [1.0-beta.130] - 2026-12-15
 

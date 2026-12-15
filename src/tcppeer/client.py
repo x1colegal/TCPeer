@@ -16,7 +16,18 @@ from pathlib import Path
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tcppeer.address_negotiation import PeerAddressAssignment, encode_addr_req, encode_get_addr, parse_addr_info
+from tcppeer.address_negotiation import (
+    Ipv4AddressAssignment,
+    Ipv6AddressAssignment,
+    PeerAddressAssignment,
+    combine_tpap_assignments,
+    encode_addr_req,
+    encode_get_addr,
+    merge_tpap_ipv4,
+    merge_tpap_ipv6,
+    parse_tpap_reply_ipv4,
+    parse_tpap_reply_ipv6,
+)
 from tcppeer.config import ClientConfig, ConfigurationError
 from tcppeer.dns import discover_upstream_dns
 from tcppeer.exit_node import HostIpv6Isolation
@@ -95,6 +106,8 @@ class Client(Server):
         self._registration_complete = asyncio.Event()
         self._current_assignment: PeerAddressAssignment | None = None
         self._secondary_assignments: dict[str, PeerAddressAssignment] = {}
+        self._secondary_pending: dict[str, list[object]] = {}
+        self._config_path: Path | None = None
         self._pending_tpp_pings = {}
         self._active_server_ipv6 = ipaddress.IPv6Address("::")
         self._overlay_ipv4: ipaddress.IPv4Address | None = None
@@ -186,6 +199,7 @@ class Client(Server):
                 asyncio.create_task(self._address_change_loop(), name="address-change"),
                 asyncio.create_task(self._address_refresh_loop(), name="address-refresh"),
                 asyncio.create_task(self._endpoint_mapping_loop(), name="endpoint-mapping"),
+                asyncio.create_task(self._config_reload_loop(), name="config-reload"),
             })
             done, pending = await asyncio.wait(self._tasks, return_when=asyncio.FIRST_EXCEPTION)
             for task in pending:
@@ -234,28 +248,66 @@ class Client(Server):
         writer.write(encode_addr_req(self.config.peer_id))
         await writer.drain()
         assignment: PeerAddressAssignment | None = None
+        pending_v4: Ipv4AddressAssignment | None = None
+        pending_v6: Ipv6AddressAssignment | None = None
 
         def on_addr(control: ControlMessage) -> None:
-            nonlocal assignment
-            if control.command == "ADDR-INFO":
-                assignment = parse_addr_info(control)
+            nonlocal assignment, pending_v4, pending_v6
+            if control.command == "TPAP-REPLY-IPV4":
+                pending_v4 = parse_tpap_reply_ipv4(control)
+            elif control.command == "TPAP-REPLY-IPV6":
+                pending_v6 = parse_tpap_reply_ipv6(control)
+            if pending_v4 is not None and pending_v6 is not None:
+                assignment = combine_tpap_assignments(pending_v4, pending_v6)
 
         for _ in range(16):
             await asyncio.wait_for(read_data(reader, writer, addr_control=on_addr, return_on_addr=True), timeout=8)
             if assignment is not None:
                 break
         if assignment is None:
-            raise ProtocolError("address negotiation did not receive ADDR-INFO")
+            raise ProtocolError("address negotiation did not receive TPAP-REPLY-IPv4 and TPAP-REPLY-IPv6")
         await self._apply_address_assignment(assignment)
 
     async def _handle_addr_info(self, control: ControlMessage, peer_id: str | None = None) -> None:
-        assignment = parse_addr_info(control)
         if peer_id is not None and peer_id != self.config.target_peer:
-            if self._is_exit_node_peer(peer_id):
-                await self._apply_secondary_address_assignment(peer_id, assignment)
+            if not self._is_exit_node_peer(peer_id):
+                return
+            existing = self._secondary_assignments.get(peer_id)
+            if control.command == "TPAP-REPLY-IPV4":
+                v4 = parse_tpap_reply_ipv4(control)
+                if existing is not None:
+                    await self._apply_secondary_address_assignment(peer_id, merge_tpap_ipv4(existing, v4))
+                else:
+                    slot = self._secondary_pending.setdefault(peer_id, [None, None])
+                    slot[0] = v4
+                    if slot[1] is not None:
+                        await self._apply_secondary_address_assignment(
+                            peer_id, combine_tpap_assignments(v4, slot[1])  # type: ignore[arg-type]
+                        )
+            elif control.command == "TPAP-REPLY-IPV6":
+                v6 = parse_tpap_reply_ipv6(control)
+                if existing is not None:
+                    await self._apply_secondary_address_assignment(peer_id, merge_tpap_ipv6(existing, v6))
+                else:
+                    slot = self._secondary_pending.setdefault(peer_id, [None, None])
+                    slot[1] = v6
+                    if slot[0] is not None:
+                        await self._apply_secondary_address_assignment(
+                            peer_id, combine_tpap_assignments(slot[0], v6)  # type: ignore[arg-type]
+                        )
             return
-        if assignment != self._current_assignment:
-            await self._apply_address_assignment(assignment)
+
+        cur = self._current_assignment
+        if cur is None:
+            return
+        if control.command == "TPAP-REPLY-IPV4":
+            updated = merge_tpap_ipv4(cur, parse_tpap_reply_ipv4(control))
+        elif control.command == "TPAP-REPLY-IPV6":
+            updated = merge_tpap_ipv6(cur, parse_tpap_reply_ipv6(control))
+        else:
+            return
+        if updated != cur:
+            await self._apply_address_assignment(updated)
 
     async def _apply_secondary_address_assignment(
         self, peer_id: str, assignment: PeerAddressAssignment,
@@ -302,15 +354,24 @@ class Client(Server):
                 if writer is None or writer.is_closing():
                     continue
                 try:
+                    existing = (
+                        self._current_assignment
+                        if peer_id == self.config.target_peer
+                        else self._secondary_assignments.get(peer_id)
+                    )
                     msg = (
                         encode_addr_req(self.config.peer_id)
-                        if peer_id != self.config.target_peer and peer_id not in self._secondary_assignments
-                        else encode_get_addr(self.config.peer_id)
+                        if peer_id != self.config.target_peer and existing is None
+                        else encode_get_addr(
+                            self.config.peer_id,
+                            current_ipv4=f"{existing.ipv4}/{existing.ipv4_prefix}" if existing else None,
+                            current_ipv6=f"{existing.ipv6}/{existing.ipv6_prefix}" if existing else None,
+                        )
                     )
                     writer.write(msg)
                     await writer.drain()
                 except (ConnectionError, OSError):
-                    LOG.debug("Failed to send 30s GET-ADDR to %s", peer_id, exc_info=True)
+                    LOG.debug("Failed to send 30s TPAP refresh to %s", peer_id, exc_info=True)
 
     async def _apply_address_assignment(self, assignment: PeerAddressAssignment) -> None:
         old_ipv4 = self._overlay_ipv4
@@ -505,6 +566,31 @@ class Client(Server):
                 return sec.ipv4
         return None
 
+    async def _config_reload_loop(self) -> None:
+        while True:
+            await asyncio.sleep(15)
+            await self._reload_config_once()
+
+    async def _reload_config_once(self) -> None:
+        config_path = getattr(self, "_config_path", None)
+        if config_path is None:
+            return
+        try:
+            new_config = ClientConfig.from_file(config_path)
+        except (OSError, ConfigurationError) as exc:
+            LOG.warning("Client config reload failed for %s: %s", config_path, exc)
+            return
+        old_config = self.config
+        if (
+            new_config.use_exit_node == old_config.use_exit_node
+            and new_config.target_peer == old_config.target_peer
+        ):
+            return
+        self.config = new_config
+        if self._current_assignment is not None:
+            self._configure_routes(self._current_assignment)
+        LOG.info("Applied updated client config from %s", config_path)
+
     async def _handle_peer_packet(self, packet: bytes, writer, peer_id: str) -> None:
         async def deliver_local(local_pkt: bytes) -> None:
             self._queue_tun_packet(peer_id, local_pkt)
@@ -526,7 +612,9 @@ def main() -> None:
         raise SystemExit(f"Configuration error: {exc}") from exc
     logging.basicConfig(level=config.log_level, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     try:
-        asyncio.run(Client(config).run())
+        client = Client(config)
+        client._config_path = Path(args.config)
+        asyncio.run(client.run())
     except KeyboardInterrupt:
         LOG.info("Client stopped")
 

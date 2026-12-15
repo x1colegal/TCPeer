@@ -6,8 +6,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from tcppeer.address_negotiation import (
     PeerAddressAssignment,
-    encode_addr_info,
     encode_addr_req,
+    encode_tpap_reply_ipv4,
+    encode_tpap_reply_ipv6,
 )
 from tcppeer.client import Client
 from tcppeer.config import apply_toml_settings
@@ -46,6 +47,8 @@ class MultiExitNodeTpcpTests(unittest.TestCase):
         server._primary_exit_peer_id = None
         server._secondary_exit_assigned = False
         server._secondary_exit_assignment = None
+        server._secondary_pending_v4 = None
+        server._secondary_pending_v6 = None
         server.direct_writers = {}
         server.tun = SimpleNamespace(configure=MagicMock(), remove_address=MagicMock())
         server._coordinator_writer = None
@@ -71,7 +74,8 @@ class MultiExitNodeTpcpTests(unittest.TestCase):
 
         asyncio.run(server._resolve_exit_node_ip_conflict("exit-a", "10.50.0.1", "2001:f00d:beef:7f00::1"))
         self.assertEqual(server._primary_exit_peer_id, "exit-a")
-        self.assertIn(b"TPCP/2 REQ-ADDR\r\n", bytes(written))
+        self.assertIn(b"TPCP/2 TPAP-GET-IPV4\r\n", bytes(written))
+        self.assertIn(b"TPCP/2 TPAP-GET-IPV6\r\n", bytes(written))
 
         assignment = PeerAddressAssignment(
             ipv4=ipaddress.IPv4Address("10.50.0.77"),
@@ -85,11 +89,14 @@ class MultiExitNodeTpcpTests(unittest.TestCase):
             dns_ipv6=(),
             default_route=True,
         )
-        ctrl = parse_control(encode_addr_info(assignment))
-        asyncio.run(server._handle_addr_info(ctrl, peer_id="other-exit"))
+        ctrl_v4 = parse_control(encode_tpap_reply_ipv4(assignment))
+        ctrl_v6 = parse_control(encode_tpap_reply_ipv6(assignment))
+        asyncio.run(server._handle_addr_info(ctrl_v4, peer_id="other-exit"))
+        asyncio.run(server._handle_addr_info(ctrl_v6, peer_id="other-exit"))
         self.assertFalse(server._secondary_exit_assigned)
 
-        asyncio.run(server._handle_addr_info(ctrl, peer_id="exit-a"))
+        asyncio.run(server._handle_addr_info(ctrl_v4, peer_id="exit-a"))
+        asyncio.run(server._handle_addr_info(ctrl_v6, peer_id="exit-a"))
 
         self.assertTrue(server._secondary_exit_assigned)
         self.assertEqual(str(server._active_server_ipv4), "10.50.0.1")
@@ -104,7 +111,8 @@ class MultiExitNodeTpcpTests(unittest.TestCase):
 
         written.clear()
         asyncio.run(server._before_direct_data(None, writer, "exit-a"))
-        self.assertIn(b"TPCP/2 GET-ADDR\r\n", bytes(written))
+        self.assertIn(b"TPCP/2 TPAP-GET-IPV4\r\n", bytes(written))
+        self.assertIn(b"Mode: refresh\r\n", bytes(written))
 
     def test_primary_exit_node_ignores_secondary(self) -> None:
         server = self._make_server("exit-a")
@@ -180,6 +188,7 @@ class ClientSecondaryExitNodeTpcpTests(unittest.TestCase):
             default_route=True,
         )
         client._secondary_assignments = {}
+        client._secondary_pending = {}
         client.tun = SimpleNamespace(configure=MagicMock(), remove_address=MagicMock())
         client._remove_overlay_route = MagicMock()
         client.store = SimpleNamespace(
@@ -197,7 +206,8 @@ class ClientSecondaryExitNodeTpcpTests(unittest.TestCase):
         writer = SimpleNamespace(write=lambda d: written.extend(d), drain=AsyncMock())
 
         asyncio.run(client._before_direct_data(None, writer, "exit-2"))
-        self.assertIn(b"TPCP/2 REQ-ADDR\r\n", bytes(written))
+        self.assertIn(b"TPCP/2 TPAP-GET-IPV4\r\n", bytes(written))
+        self.assertIn(b"TPCP/2 TPAP-GET-IPV6\r\n", bytes(written))
 
         sec_v1 = PeerAddressAssignment(
             ipv4=ipaddress.IPv4Address("10.60.0.22"),
@@ -211,7 +221,8 @@ class ClientSecondaryExitNodeTpcpTests(unittest.TestCase):
             dns_ipv6=(),
             default_route=True,
         )
-        asyncio.run(client._handle_addr_info(parse_control(encode_addr_info(sec_v1)), peer_id="exit-2"))
+        asyncio.run(client._handle_addr_info(parse_control(encode_tpap_reply_ipv4(sec_v1)), peer_id="exit-2"))
+        asyncio.run(client._handle_addr_info(parse_control(encode_tpap_reply_ipv6(sec_v1)), peer_id="exit-2"))
 
         self.assertEqual(str(client._overlay_ipv4), "10.50.0.10")
         self.assertEqual(str(client._overlay_ipv6), "2001:f00d:beef:7f00::10")
@@ -230,12 +241,14 @@ class ClientSecondaryExitNodeTpcpTests(unittest.TestCase):
             dns_ipv6=(),
             default_route=True,
         )
-        asyncio.run(client._handle_addr_info(parse_control(encode_addr_info(sec_v2)), peer_id="exit-2"))
+        asyncio.run(client._handle_addr_info(parse_control(encode_tpap_reply_ipv4(sec_v2)), peer_id="exit-2"))
+        asyncio.run(client._handle_addr_info(parse_control(encode_tpap_reply_ipv6(sec_v2)), peer_id="exit-2"))
         client.tun.remove_address.assert_called_once_with("2001:db8:2::22", 64)
         client.tun.configure.assert_called_with("10.60.0.22", 24, "2001:db8:99::22", 64)
 
         client.tun.configure.reset_mock()
-        asyncio.run(client._handle_addr_info(parse_control(encode_addr_info(sec_v2)), peer_id="phone-peer"))
+        asyncio.run(client._handle_addr_info(parse_control(encode_tpap_reply_ipv4(sec_v2)), peer_id="phone-peer"))
+        asyncio.run(client._handle_addr_info(parse_control(encode_tpap_reply_ipv6(sec_v2)), peer_id="phone-peer"))
         client.tun.configure.assert_not_called()
 
     def test_configure_routes_deletes_default_routes_when_exit_node_disabled(self) -> None:
@@ -269,6 +282,8 @@ class OfflinePdRefreshTests(unittest.TestCase):
         server._active_ipv6_prefix = ipaddress.IPv6Network("2001:f00d:beef:8800::/64")
         server._assigned_peer_ipv4 = {"offline-phone": ipaddress.IPv4Address("10.50.0.42")}
         server._assigned_peer_iid6 = {"offline-phone": 0x123456789ABCDEF0}
+        server._secondary_pending_v4 = None
+        server._secondary_pending_v6 = None
         server.direct_writers = {}
         saved = {}
         server.store = SimpleNamespace(
@@ -578,6 +593,36 @@ class Dhcpv6PdAndUnassignedDropTests(unittest.TestCase):
         pkt[16:20] = ipaddress.IPv4Address("172.16.0.255").packed
         asyncio.run(server._handle_peer_packet(bytes(pkt), server.direct_writers["peer-a"], "peer-a"))
         self.assertEqual(queued, [])
+
+    def test_server_and_client_config_reload_once_no_attribute_errors(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from tcppeer.config import ClientConfig, ServerConfig
+
+        with tempfile.TemporaryDirectory() as tmp:
+            srv_cfg = Path(tmp) / "server.toml"
+            srv_cfg.write_text(
+                '[coordinator]\naddress = "coord.example.com"\nport = 7443\n'
+                '[identity]\nnetwork = "home"\npeer_id = "exit-1"\nsecret = "s"\n',
+                encoding="utf-8",
+            )
+            server = object.__new__(Server)
+            server._config_path = srv_cfg
+            server.config = ServerConfig.from_file(srv_cfg)
+            server._pd_active = False
+            asyncio.run(server._reload_config_once())
+
+            cli_cfg = Path(tmp) / "client.toml"
+            cli_cfg.write_text(
+                '[coordinator]\naddress = "coord.example.com"\nport = 7443\n'
+                '[identity]\nnetwork = "home"\npeer_id = "cli-1"\nsecret = "s"\n'
+                '[direct]\ntarget_peer = "exit-1"\n',
+                encoding="utf-8",
+            )
+            client = object.__new__(Client)
+            client._config_path = cli_cfg
+            client.config = ClientConfig.from_file(cli_cfg)
+            asyncio.run(client._reload_config_once())
 
 
 if __name__ == "__main__":
