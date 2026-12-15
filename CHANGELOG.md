@@ -2,6 +2,11 @@
 
 All notable changes to TCPeer are documented in this file.
 
+## [1.0-beta.131] - 2026-12-15
+
+### Added
+- Add **Block VPN Bypass** option (enabled by default, with toggle in Settings) in Android (`VpnConfiguration.kt`, `MainActivity.kt`, `TcpPeerVpnService.kt`): enforces strict no-bypass VPN routing without using Android's native "Block connections without VPN" setting and maintains a lockdown TUN during startup/reconnects so non-LAN traffic cannot leak, while preserving direct local network access.
+
 ## [1.0-beta.130] - 2026-12-15
 
 ### Added

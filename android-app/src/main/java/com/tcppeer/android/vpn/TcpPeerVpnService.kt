@@ -352,6 +352,9 @@ class TcpPeerVpnService : VpnService() {
         connectionJob = serviceScope.launch {
             try {
                 val config = ConfigurationStore(this@TcpPeerVpnService).load().also { it.validate() }
+                if (config.blockVpnBypass && config.useExitNode && tunnel == null) {
+                    ensureLockdownTunnel(generation, config)
+                }
                 runConnection(config, generation)
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -2532,10 +2535,39 @@ class TcpPeerVpnService : VpnService() {
         }
         preserveLocalNetworkAccess(builder, assignment.ipv4, assignment.ipv6, effectiveUseExitNode)
         excludeAndroidAuto(builder)
+        if (!config.blockVpnBypass) {
+            builder.allowBypass()
+        }
         if (effectiveUseExitNode) {
             assignment.dns.distinctBy { it.hostAddress }.forEach(builder::addDnsServer)
         }
         return builder.establish()
+    }
+
+    private fun ensureLockdownTunnel(generation: Long, config: VpnConfiguration) {
+        val dummyV4 = InetAddress.getByName("10.255.255.2") as Inet4Address
+        val dummyV6 = InetAddress.getByName("fd00:ffff::2") as Inet6Address
+        val builder = Builder()
+            .setSession("TCPeer (Lockdown)")
+            .setMtu(config.mtu)
+            .setBlocking(true)
+            .addAddress(dummyV4, 32)
+            .addAddress(dummyV6, 128)
+        preserveLocalNetworkAccess(builder, dummyV4, dummyV6, useExitNode = true)
+        excludeAndroidAuto(builder)
+        runCatching { builder.addDisallowedApplication(packageName) }
+        val descriptor = builder.establish() ?: return
+        val streams = runCatching { publishTunnel(generation, descriptor) }.getOrNull() ?: return
+        serviceScope.launch(Dispatchers.IO) {
+            val buffer = ByteArray(4096)
+            runCatching {
+                while (true) {
+                    val read = streams.input.read(buffer)
+                    if (read < 0) break
+                }
+            }
+        }
+        Log.i(TAG, "Established lockdown VPN tunnel (LAN allowed, non-LAN leaks blocked)")
     }
 
     private fun excludeAndroidAuto(builder: Builder) {

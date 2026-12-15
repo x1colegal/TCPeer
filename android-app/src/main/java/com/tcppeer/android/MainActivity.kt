@@ -871,6 +871,17 @@ private fun NetworkSettingsPanel(
                 onCheckedChange = { onConfigurationChange(configuration.copy(useExitNode = it)) },
                 enabled = !active,
             )
+            SettingsSwitchCard(
+                title = "Block VPN Bypass",
+                description = if (configuration.blockVpnBypass) {
+                    "Prevents apps from bypassing TCPeer and blocks non-LAN leaks during reconnects while keeping local network access."
+                } else {
+                    "Apps may bypass the VPN when allowed by Android or during reconnects."
+                },
+                checked = configuration.blockVpnBypass,
+                onCheckedChange = { onConfigurationChange(configuration.copy(blockVpnBypass = it)) },
+                enabled = !active,
+            )
             SettingsField(
                 value = configuration.targetPeerId,
                 onValueChange = { onConfigurationChange(configuration.copy(targetPeerId = it)) },

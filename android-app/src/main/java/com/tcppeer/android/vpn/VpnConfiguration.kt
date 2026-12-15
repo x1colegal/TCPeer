@@ -55,6 +55,7 @@ data class VpnConfiguration(
     val automaticDeviceName: Boolean = true,
     val secret: String = "",
     val useExitNode: Boolean = true,
+    val blockVpnBypass: Boolean = true,
     val targetPeerId: String = "main-server",
     val directPort: Int = 7444,
     val mtu: Int = 1400,
@@ -155,6 +156,7 @@ class ConfigurationStore(private val context: Context) {
         },
         secret = preferences.getString("secret", "") ?: "",
         useExitNode = preferences.getBoolean("use_exit_node", true),
+        blockVpnBypass = preferences.getBoolean("block_vpn_bypass", true),
         targetPeerId = preferences.getString("target_peer_id", "main-server") ?: "main-server",
         directPort = preferences.getInt("direct_port", 7444),
         mtu = preferences.getInt("mtu", 1400),
@@ -178,6 +180,7 @@ class ConfigurationStore(private val context: Context) {
             putBoolean("automatic_device_name", value.automaticDeviceName)
             putString("secret", value.secret)
             putBoolean("use_exit_node", value.useExitNode)
+            putBoolean("block_vpn_bypass", value.blockVpnBypass)
             putString("target_peer_id", value.targetPeerId)
             putInt("direct_port", value.directPort)
             putInt("mtu", value.mtu)
