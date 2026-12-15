@@ -34,11 +34,12 @@ TCPeer currently provides:
 - Stateless TPAP/1 (TCPeer Address Protocol) over TPCP/2 with separate IPv4/IPv6 negotiation (`TPAP-GET` / `TPAP-REPLY` with `IP-Protocol: IPv4 | IPv6`, 30s refresh, and proactive `block-change` pushes)
 - Live 15s config reload on Linux Server and Client (`server.toml` / `client.toml`) so subnet, prefix, DNS, and Exit Node changes apply without restarting services
 - In-band PeerNet All Peers UDP/ICMP(v6) multicast to `<PD>::616c:6c70:6565:7273` (`allpeers` in ASCII) and `<ipv4_subnet>.broadcast_address` (e.g. `172.16.255.255` for `/16`, `10.50.0.255` for `/24`)
-- Custom IPv4 PeerNet subnet sizes (`/16`, `/24`, etc.) with automatic prefix remapping when changing blocks
+- Custom IPv4 PeerNet subnet sizes (`/16`, `/24`, etc.) with automatic random re-allocation when changing blocks or prefix lengths
 - CLI settings management via `tcppeer --change-settings` and `tcppeer-devices --change-settings`
-- Multi-Exit-Node mesh & secondary TPCP/2 address negotiation (preserving own/primary IPs, with `/32` and `/128` fallback mesh routes)
-- DHCPv6 Prefix Delegation support (preserving 64-bit peer host IDs across prefix changes, including offline `addresses.tpsf` refresh)
-- Automatic upstream DNS discovery (delivered via TPCP/2 `ADDR-INFO`)
+- Multi-Exit-Node mesh & secondary TPAP/1 over TPCP/2 address negotiation (preserving own/primary IPs, with `/32` and `/128` fallback mesh routes)
+- Full DHCPv6 Prefix Delegation client (`SOLICIT`/`REQUEST`/`RENEW`/`REBIND`/`RELEASE` with `T1`-aware refresh, preserving 64-bit peer host IDs across prefix changes including offline `addresses.tpsf`)
+- Automatic upstream DNS discovery (delivered via TPAP/1 `TPAP-REPLY`)
+- Android **Block VPN Bypass** option (disables `allowBypass()` when enabled while preserving direct local network access)
 - IPv4 and IPv6 forwarding
 - NAT44
 - NAT66
@@ -771,7 +772,7 @@ When `enabled = true`, TCPeer configures:
 
 If clients use directly routed IPv6 space, NAT66 can be disabled.
 
-When `enabled = false` (**no-internet mode**), the server disables internet forwarding and NAT, and sends `Default-Route: no` in `TPCP/2 ADDR-INFO` so Linux and Android clients only route PeerNet overlay prefixes through the tunnel.
+When `enabled = false` (**no-internet mode**), the server disables internet forwarding and NAT, and sends `Default-Route: no` in `TPCP/2 TPAP-REPLY` so Linux and Android clients only route PeerNet overlay prefixes through the tunnel.
 
 ### Custom fallback prefixes
 
@@ -823,7 +824,7 @@ If software flow offload cannot be used, normal forwarding remains available.
 
 TCPeer can discover DNS servers from the Linux server's active upstream network.
 
-TPCP/2 `ADDR-INFO` delivers discovered IPv4 and IPv6 DNS servers (`DNS-IPv4` / `DNS-IPv6`) to clients.
+`TPCP/2 TPAP-REPLY` delivers discovered IPv4 and IPv6 DNS servers (`DNS-IPv4` / `DNS-IPv6`) to clients.
 
 An empty configured DNS list can be used when automatic discovery is desired.
 
