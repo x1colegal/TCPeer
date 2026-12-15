@@ -42,13 +42,34 @@ async def request(command: str, socket_path: Path) -> list[str]:
 
 
 def parser() -> argparse.ArgumentParser:
-    result = argparse.ArgumentParser(description="Manage devices persisted by the TCPeer coordinator")
+    epilog = """Commands:
+  list                   List all known devices persisted by the coordinator
+  remove PEER_ID         Remove a known device by exact Peer-ID
+    --network NAME       Disambiguate PeerNet if Peer-ID exists in multiple networks
+    --yes                Skip confirmation prompt
+
+--change-settings KEY=VALUE ... (updates coordinator.toml):
+  [coordinator] listen_ipv4, listen_ipv6, port, admin_socket, stale_after_seconds
+  [storage]     db
+
+Examples:
+  sudo tcppeer-devices list
+  sudo tcppeer-devices --instance 2 list
+  sudo tcppeer-devices remove PHONE_PEER_ID --network home --yes
+  sudo tcppeer-devices --change-settings port=7453 stale_after_seconds=90
+  sudo tcppeer-devices --instance 2 --change-settings coordinator.port=7455
+"""
+    result = argparse.ArgumentParser(
+        description="Manage devices persisted by the TCPeer coordinator",
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     result.add_argument("--config", type=Path, help="coordinator config file (default: /etc/tcppeer/coordinator.toml)")
     result.add_argument("--instance", help="named coordinator instance (e.g. '2' for coordinator-2.toml)")
     result.add_argument("--socket", type=Path, help=argparse.SUPPRESS)
     result.add_argument(
         "--change-settings", nargs="+", metavar="KEY=VALUE",
-        help="update one or more coordinator config settings (e.g. port=7453)",
+        help="update one or more coordinator config settings (see list below)",
     )
     commands = result.add_subparsers(dest="command", required=False)
     commands.add_parser("list", help="list all known devices")

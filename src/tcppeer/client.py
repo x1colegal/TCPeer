@@ -485,6 +485,14 @@ class Client(Server):
                 return sec.ipv6
         return None
 
+    def _active_ipv4_subnets(self) -> tuple[ipaddress.IPv4Network, ...]:
+        nets: list[ipaddress.IPv4Network] = []
+        if self._overlay_ipv4 is not None:
+            nets.append(ipaddress.IPv4Network(f"{self._overlay_ipv4}/{self._overlay_ipv4_prefix}", strict=False))
+        for sec in self._secondary_assignments.values():
+            nets.append(ipaddress.IPv4Network(f"{sec.ipv4}/{sec.ipv4_prefix}", strict=False))
+        return tuple(nets)
+
     def _local_ipv4_for_subnet(self, dst_bytes: bytes) -> ipaddress.IPv4Address | None:
         dst_ip = ipaddress.IPv4Address(dst_bytes)
         if self._overlay_ipv4 is not None:

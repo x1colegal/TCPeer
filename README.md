@@ -31,7 +31,10 @@ TCPeer currently provides:
 - In-band TPCP data-plane keepalive
 - Linux TUN interface
 - Native Android `VpnService` client
-- Stateless TPCP/2 address negotiation (`ADDR-REQ`, `GET-ADDR` 30s refresh, and proactive `ADDR-INFO` updates)
+- Stateless TPCP/2 address negotiation (`REQ-ADDR`, `GET-ADDR` 30s refresh, and proactive `ADDR-INFO` updates)
+- In-band PeerNet All Peers UDP/ICMP(v6) multicast to `<PD>::616c:6c70:6565:7273` (`allpeers` in ASCII) and `<ipv4_subnet>.broadcast_address` (e.g. `172.16.255.255` for `/16`, `10.50.0.255` for `/24`)
+- Custom IPv4 PeerNet subnet sizes (`/16`, `/24`, etc.) with automatic prefix remapping when changing blocks
+- CLI settings management via `tcppeer --change-settings` and `tcppeer-devices --change-settings`
 - Multi-Exit-Node mesh & secondary TPCP/2 address negotiation (preserving own/primary IPs, with `/32` and `/128` fallback mesh routes)
 - DHCPv6 Prefix Delegation support (preserving 64-bit peer host IDs across prefix changes, including offline `addresses.tpsf` refresh)
 - Automatic upstream DNS discovery (delivered via TPCP/2 `ADDR-INFO`)
@@ -619,7 +622,7 @@ Linux can also join a PeerNet as a non-routing client. It reuses the same TCP
 endpoint discovery, TCP4/TCP6 simultaneous-open, deterministic direct-socket
 arbitration, raw-IP stream, mesh, and TPP implementation as the Exit Node.
 
-The selected `target_peer` must provide TPCP/2 address negotiation (`ADDR-REQ` / `ADDR-INFO`) so the client
+The selected `target_peer` must provide TPCP/2 address negotiation (`REQ-ADDR` / `ADDR-INFO`) so the client
 can receive its overlay addresses. With `routing.use_exit_node = false`, only
 the learned PeerNet IPv4 and IPv6 prefixes use `tcppeer0`; normal Internet and
 DNS stay on the Linux host's upstream network. With it enabled, IPv4/IPv6
@@ -702,11 +705,20 @@ The direct TCP socket itself is protected from the VPN so that TCPeer does not t
 
 TCPeer assigns both IPv4 and IPv6 overlay addresses over the direct TCP stream using stateless **TPCP/2** control messages instead of inner DHCPv4 or ICMPv6 RS/RA:
 
-1. On initial connect, the client sends `TPCP/2 ADDR-REQ` with its `Peer-ID`.
-2. The Exit Node assigns a random IPv4 host from the configured pool (`[ipv4] pool_start..pool_end`) and a random full-octet 64-bit IPv6 Interface ID combined with the active `/64` prefix, replying with `TPCP/2 ADDR-INFO` (`IPv4`, `IPv4-Gateway`, `IPv6`, `IPv6-Gateway`, `IPv6-Prefix`, `DNS-IPv4`, `DNS-IPv6`, `Default-Route`).
+1. On initial connect, the client sends `TPCP/2 REQ-ADDR` with its `Peer-ID`.
+2. The Exit Node assigns a random IPv4 host from the configured pool (`[ipv4] pool_start..pool_end`, excluding the subnet broadcast address) and a random full-octet 64-bit IPv6 Interface ID combined with the active `/64` prefix, replying with `TPCP/2 ADDR-INFO` (`IPv4`, `IPv4-Gateway`, `IPv6`, `IPv6-Gateway`, `IPv6-Prefix`, `DNS-IPv4`, `DNS-IPv6`, `Default-Route`). When `[ipv4] subnet` changes (for example from `10.50.0.0/24` to `172.16.0.0/16`), existing peer IPv4 addresses are re-allocated randomly from the new pool.
 3. Every 30 seconds, the client sends `TPCP/2 GET-ADDR` to refresh its configuration; if the Exit Node's DHCPv6-PD prefix changes, it immediately pushes an updated `TPCP/2 ADDR-INFO` to connected peers (keeping each peer's 64-bit host ID) and refreshes offline entries in `addresses.tpsf`.
 
-When multiple Exit Nodes exist on a PeerNet, a secondary Exit Node requests an additional overlay address via `ADDR-REQ` / `GET-ADDR` from the primary Exit Node without removing its own server IPs, and Linux/Android clients can likewise negotiate secondary `ADDR-INFO` addresses with other online Exit Nodes while keeping their primary `target_peer` configuration intact.
+When multiple Exit Nodes exist on a PeerNet, a secondary Exit Node requests an additional overlay address via `REQ-ADDR` / `GET-ADDR` from the primary Exit Node without removing its own server IPs, and Linux/Android clients can likewise negotiate secondary `ADDR-INFO` addresses with other online Exit Nodes while keeping their primary `target_peer` configuration intact.
+
+### PeerNet All Peers Multicast
+
+UDP and ICMP/ICMPv6 packets addressed to:
+
+- **IPv6**: `<PD>::616c:6c70:6565:7273` (`"allpeers"` encoded in ASCII)
+- **IPv4**: `<ipv4_subnet>.broadcast_address` (for example `10.50.0.255` on `/24` or `172.16.255.255` on `/16`)
+
+are fanned out in-band to all connected peers. Intermediate nodes deduplicate packets, decrement `TTL` / `Hop Limit` by 1, forward to other connected peers, and rewrite the destination address to their own local overlay IPv4/IPv6 so kernels and applications reply directly in unicast.
 
 ---
 
@@ -941,7 +953,11 @@ sudo tcppeer-devices list
 sudo tcppeer-devices --instance 2 list
 sudo tcppeer-devices remove PHONE_PEER_ID
 sudo tcppeer-devices remove PHONE_PEER_ID --network home --yes
+sudo tcppeer-devices --change-settings port=7453 stale_after_seconds=90
+sudo tcppeer --change-settings ipv4.subnet=172.16.0.0/16 ipv4.server=172.16.0.1 ipv4.pool_start=172.16.0.10 ipv4.pool_end=172.16.255.250
 ```
+
+Run `tcppeer --help` or `tcppeer-devices --help` for the full list of supported `--change-settings` sections and keys.
 
 Removal asks for confirmation unless `--yes` is provided. If the Peer-ID is
 present in more than one PeerNet, `--network` resolves the ambiguity. Removing

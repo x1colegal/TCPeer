@@ -2,6 +2,17 @@
 
 All notable changes to TCPeer are documented in this file.
 
+## [1.0-beta.130] - 2026-12-15
+
+### Added
+- Implement full DHCPv6-PD client lifecycle (`RENEW`, `REBIND`, `RELEASE`, `OPT_STATUS_CODE` handling, `T1`/`T2`/`IAID` tracking, and `T1`-aware refresh loop) in `pd.py` and `server.py`.
+- Expand `tcppeer --help` and `tcppeer-devices --help` with all subcommands, flags, `--change-settings` sections/keys, and examples, and update `README.md`.
+
+### Fixed
+- Match IPv4 All Peers multicast strictly against each active subnet's broadcast address (`<subnet>.broadcast_address`, e.g. `172.16.255.255` for `/16`, `10.50.0.255` for `/24`) instead of any address ending in `.255` (`packet.py`, `server.py`, `client.py`, `TcpPeerProtocol.kt`, `TcpPeerVpnService.kt`).
+- Drop inbound packets addressed to unassigned overlay IPs on the Exit Node instead of writing them back to `tcppeer0` and triggering kernel ICMP `Redirect Host` loops (`server.py`).
+- Re-allocate persisted peer IPv4 addresses from the new pool when the configured IPv4 subnet or prefix length changes, and block only the subnet broadcast address rather than all `.255` addresses in `/16`+ pools (`server.py`, `state.py`).
+
 ## [1.0-beta.129] - 2026-12-15
 
 ### Added

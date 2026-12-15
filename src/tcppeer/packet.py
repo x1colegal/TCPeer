@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Iterable
 import hashlib
 import ipaddress
 import struct
@@ -211,17 +212,26 @@ def is_pd_multicast_ipv6(packet: bytes) -> bool:
     return packet[32:40] == PD_MULTICAST_IID
 
 
-def is_allpeers_ipv4(packet: bytes) -> bool:
-    """Return True if packet is an IPv4 UDP/ICMP datagram addressed to <subnet>.255."""
+def is_allpeers_ipv4(
+    packet: bytes,
+    ipv4_subnets: Iterable[ipaddress.IPv4Network] | None = None,
+) -> bool:
+    """Return True if packet is an IPv4 UDP/ICMP datagram addressed to a subnet broadcast address."""
     if len(packet) < 20 or (packet[0] >> 4) != 4:
         return False
     if packet[9] not in (IPPROTO_ICMP, IPPROTO_UDP):
         return False
+    if ipv4_subnets is not None:
+        dst = ipaddress.IPv4Address(packet[16:20])
+        return any(dst == net.broadcast_address for net in ipv4_subnets)
     return packet[19] == 255
 
 
-def is_allpeers_packet(packet: bytes) -> bool:
-    return is_pd_multicast_ipv6(packet) or is_allpeers_ipv4(packet)
+def is_allpeers_packet(
+    packet: bytes,
+    ipv4_subnets: Iterable[ipaddress.IPv4Network] | None = None,
+) -> bool:
+    return is_pd_multicast_ipv6(packet) or is_allpeers_ipv4(packet, ipv4_subnets=ipv4_subnets)
 
 
 def _update_checksum_16(old_cksum: int, old_bytes: bytes, new_bytes: bytes) -> int:

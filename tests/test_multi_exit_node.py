@@ -272,7 +272,7 @@ class OfflinePdRefreshTests(unittest.TestCase):
         server.direct_writers = {}
         saved = {}
         server.store = SimpleNamespace(
-            set_peer_address=lambda peer_id, v4, v6: saved.__setitem__(peer_id, (v4, v6)),
+            set_peer_address=lambda peer_id, v4, v6, **kwargs: saved.__setitem__(peer_id, (v4, v6)),
         )
         server._load_overlay_peer_index = MagicMock()
 
@@ -428,6 +428,156 @@ class CliSettingsTests(unittest.TestCase):
             content = cfg.read_text(encoding="utf-8")
             self.assertIn('prefix = "fc00:1::/64"', content)
             self.assertIn("enabled = false", content)
+
+
+class Ipv4BlockRemapTests(unittest.TestCase):
+    def test_remaps_old_ipv4_prefix_preserving_host_and_never_assigns_255(self) -> None:
+        server = object.__new__(Server)
+        server.config = SimpleNamespace(
+            ipv4_subnet=ipaddress.ip_network("172.16.0.0/16"),
+            server_ipv4=ipaddress.ip_address("172.16.0.1"),
+            pool_start=ipaddress.ip_address("172.16.0.10"),
+            pool_end=ipaddress.ip_address("172.16.255.250"),
+        )
+        server._active_server_ipv4 = server.config.server_ipv4
+
+        reallocated = server._remap_or_allocate_ipv4(
+            ipaddress.ip_address("10.50.0.185"),
+            set(),
+            old_prefixlen=24,
+        )
+        self.assertIn(reallocated, server.config.ipv4_subnet)
+        self.assertTrue(server.config.pool_start <= reallocated <= server.config.pool_end)
+
+        # Prefixlen change within same block also re-randomizes
+        reallocated_prefix = server._remap_or_allocate_ipv4(
+            ipaddress.ip_address("172.16.0.185"),
+            set(),
+            old_prefixlen=24,
+        )
+        self.assertIn(reallocated_prefix, server.config.ipv4_subnet)
+
+        # Same prefixlen & valid IP is preserved
+        kept = server._remap_or_allocate_ipv4(
+            ipaddress.ip_address("172.16.42.185"),
+            set(),
+            old_prefixlen=16,
+        )
+        self.assertEqual(kept, ipaddress.ip_address("172.16.42.185"))
+
+        # Subnet broadcast (172.16.255.255) is never preserved or allocated
+        reallocated_bcast = server._remap_or_allocate_ipv4(
+            ipaddress.ip_address("10.50.255.255"),
+            set(),
+        )
+        self.assertNotEqual(reallocated_bcast, server.config.ipv4_subnet.broadcast_address)
+        self.assertIn(reallocated_bcast, server.config.ipv4_subnet)
+
+        # Deterministic check on tight pool containing 172.16.0.255
+        server.config.pool_start = ipaddress.ip_address("172.16.0.254")
+        server.config.pool_end = ipaddress.ip_address("172.16.1.0")
+        allocated = set()
+        for _ in range(3):
+            ip = server._random_ipv4_host(allocated)
+            allocated.add(ip)
+        self.assertEqual(
+            allocated,
+            {
+                ipaddress.ip_address("172.16.0.254"),
+                ipaddress.ip_address("172.16.0.255"),
+                ipaddress.ip_address("172.16.1.0"),
+            },
+        )
+
+        # Tight pool at subnet end never allocates broadcast_address
+        server.config.pool_start = ipaddress.ip_address("172.16.255.254")
+        server.config.pool_end = ipaddress.ip_address("172.16.255.255")
+        self.assertEqual(
+            server._random_ipv4_host(set()),
+            ipaddress.ip_address("172.16.255.254"),
+        )
+        with self.assertRaises(RuntimeError):
+            server._random_ipv4_host({ipaddress.ip_address("172.16.255.254")})
+
+        # Non-broadcast .255 in /16 is NOT matched as All Peers when subnet is provided
+        subnet_16 = [ipaddress.ip_network("172.16.0.0/16")]
+        pkt_mid = bytearray(28)
+        pkt_mid[0] = 0x45
+        pkt_mid[9] = 17
+        pkt_mid[16:20] = ipaddress.IPv4Address("172.16.0.255").packed
+        self.assertFalse(is_allpeers_packet(bytes(pkt_mid), ipv4_subnets=subnet_16))
+        pkt_bcast = bytearray(pkt_mid)
+        pkt_bcast[16:20] = ipaddress.IPv4Address("172.16.255.255").packed
+        self.assertTrue(is_allpeers_packet(bytes(pkt_bcast), ipv4_subnets=subnet_16))
+
+
+class Dhcpv6PdAndUnassignedDropTests(unittest.TestCase):
+    def test_pd_parse_t1_t2_status_and_renew_rebind_encoding(self) -> None:
+        import struct
+        from tcppeer.pd import (
+            OPT_IA_PD,
+            OPT_IAPREFIX,
+            OPT_SERVERID,
+            OPT_STATUS_CODE,
+            REBIND,
+            RENEW,
+            REPLY,
+            DelegatedPrefix,
+            _message,
+            _option,
+            _parse_pd,
+        )
+
+        tx = b"\x12\x34\x56"
+        server_id = b"\x00\x01\x00\x01"
+        iaprefix = struct.pack("!IIB16s", 1800, 3600, 56, ipaddress.IPv6Address("2001:db8:1234::").packed)
+        ia_pd = struct.pack("!III", 7, 900, 1440) + _option(OPT_IAPREFIX, iaprefix)
+        reply = bytes((REPLY,)) + tx + _option(OPT_SERVERID, server_id) + _option(OPT_IA_PD, ia_pd)
+        parsed = _parse_pd(reply, tx)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed.t1, 900)
+        self.assertEqual(parsed.t2, 1440)
+        self.assertEqual(parsed.iaid, 7)
+
+        # Non-zero status code rejects reply
+        bad_ia_pd = ia_pd + _option(OPT_STATUS_CODE, struct.pack("!H", 3))
+        bad_reply = bytes((REPLY,)) + tx + _option(OPT_SERVERID, server_id) + _option(OPT_IA_PD, bad_ia_pd)
+        self.assertIsNone(_parse_pd(bad_reply, tx))
+
+        # RENEW includes SERVERID and IAPREFIX; REBIND omits SERVERID
+        renew_msg = _message(RENEW, tx, b"duid", 7, server_id=server_id, delegated=parsed)
+        self.assertEqual(renew_msg[0], RENEW)
+        self.assertIn(server_id, renew_msg)
+        self.assertIn(ipaddress.IPv6Address("2001:db8:1234::").packed, renew_msg)
+
+        rebind_msg = _message(REBIND, tx, b"duid", 7, server_id=None, delegated=parsed)
+        self.assertEqual(rebind_msg[0], REBIND)
+        self.assertNotIn(server_id, rebind_msg)
+        self.assertIn(ipaddress.IPv6Address("2001:db8:1234::").packed, rebind_msg)
+
+    def test_exit_node_drops_unassigned_overlay_ipv4_instead_of_looping_to_tun(self) -> None:
+        server = object.__new__(Server)
+        server.config = SimpleNamespace(
+            target_peer=None,
+            ipv4_subnet=ipaddress.ip_network("172.16.0.0/16"),
+            ipv6_prefix=ipaddress.ip_network("fdfe:cafe:cafe::/64"),
+        )
+        server._active_server_ipv4 = ipaddress.IPv4Address("172.16.0.1")
+        server._active_server_ipv6 = ipaddress.IPv6Address("fdfe:cafe:cafe::1")
+        server._active_ipv6_prefix = server.config.ipv6_prefix
+        server._secondary_exit_assignment = None
+        server._overlay_peer_index = {}
+        server.direct_writers = {"peer-a": object()}
+        queued = []
+        server._queue_tun_packet = lambda pid, pkt: queued.append((pid, pkt))
+
+        pkt = bytearray(28)
+        pkt[0] = 0x45
+        pkt[9] = 1
+        pkt[12:16] = ipaddress.IPv4Address("172.16.0.223").packed
+        pkt[16:20] = ipaddress.IPv4Address("172.16.0.255").packed
+        asyncio.run(server._handle_peer_packet(bytes(pkt), server.direct_writers["peer-a"], "peer-a"))
+        self.assertEqual(queued, [])
 
 
 if __name__ == "__main__":

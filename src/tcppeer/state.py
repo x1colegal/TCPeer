@@ -198,11 +198,34 @@ class StateStore:
                 result[str(peer_id)] = (ipv4, iid6)
             return result
 
-    def set_peer_address(self, peer_id: str, ipv4: str | None, ipv6: str | None) -> None:
-        entry = {
+    def peer_ipv4_prefixes(self) -> dict[str, int]:
+        with self._lock:
+            result: dict[str, int] = {}
+            for peer_id, entry in self._peer_addresses.items():
+                if not isinstance(entry, dict):
+                    continue
+                raw_prefix = entry.get("ipv4_prefix")
+                if raw_prefix is not None:
+                    try:
+                        result[str(peer_id)] = int(raw_prefix)
+                    except (TypeError, ValueError):
+                        pass
+            return result
+
+    def set_peer_address(
+        self,
+        peer_id: str,
+        ipv4: str | None,
+        ipv6: str | None,
+        *,
+        ipv4_prefix: int | None = None,
+    ) -> None:
+        entry: dict[str, object] = {
             "ipv4": ipv4 or "",
             "ipv6": ipv6 or "",
         }
+        if ipv4_prefix is not None:
+            entry["ipv4_prefix"] = int(ipv4_prefix)
         with self._lock:
             if self._peer_addresses.get(peer_id) == entry:
                 return

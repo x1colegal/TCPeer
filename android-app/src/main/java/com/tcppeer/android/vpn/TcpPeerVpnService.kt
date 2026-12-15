@@ -1674,14 +1674,15 @@ class TcpPeerVpnService : VpnService() {
         }
     }
 
+    private fun activeIpv4Subnets(): List<Pair<Inet4Address, Int>> = buildList {
+        currentAddressAssignment?.let { add(it.ipv4 to it.ipv4PrefixLength) }
+        secondaryAddressAssignments.values.forEach { add(it.ipv4 to it.ipv4PrefixLength) }
+    }
+
     private fun localIpv4ForSubnet(packet: ByteArray): Inet4Address? {
         val dst = runCatching { InetAddress.getByAddress(packet.copyOfRange(16, 20)) as? Inet4Address }.getOrNull()
             ?: return null
-        val candidates = buildList {
-            currentAddressAssignment?.let { add(it.ipv4 to it.ipv4PrefixLength) }
-            secondaryAddressAssignments.values.forEach { add(it.ipv4 to it.ipv4PrefixLength) }
-        }
-        return candidates.firstOrNull { (addr, prefixLen) ->
+        return activeIpv4Subnets().firstOrNull { (addr, prefixLen) ->
             networkAddress(dst, prefixLen) == networkAddress(addr, prefixLen)
         }?.first
     }
@@ -1694,7 +1695,7 @@ class TcpPeerVpnService : VpnService() {
         tunPackets: TunPacketSink,
         length: Int = packet.size,
     ): Int {
-        if (com.tcppeer.android.protocol.isAllPeersPacket(packet, length)) {
+        if (com.tcppeer.android.protocol.isAllPeersPacket(packet, length, activeIpv4Subnets())) {
             if (multicastDeduper.seenOrAdd(packet, length)) return 0
             if ((packet[0].toInt() ushr 4) == 4) {
                 localIpv4ForSubnet(packet)?.let { localIp4 ->
@@ -2724,7 +2725,7 @@ class TcpPeerVpnService : VpnService() {
                 if (isOutboundLanBlocked(buffer, count)) {
                     continue
                 }
-                if (com.tcppeer.android.protocol.isAllPeersPacket(buffer, count)) {
+                if (com.tcppeer.android.protocol.isAllPeersPacket(buffer, count, activeIpv4Subnets())) {
                     multicastDeduper.seenOrAdd(buffer, count)
                     peerOutputs.values.distinct().forEach { out ->
                         runCatching {

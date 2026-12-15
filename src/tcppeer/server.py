@@ -249,14 +249,33 @@ class Server:
         self.dns = config.dns or discover_upstream_dns({config.tun_name})
         self._assigned_peer_ipv4: dict[str, ipaddress.IPv4Address] = {}
         self._assigned_peer_iid6: dict[str, int] = {}
+        saved_v4_prefixes = self.store.peer_ipv4_prefixes()
         for saved_peer_id, (saved_v4, saved_iid6) in self.store.peer_addresses().items():
-            if saved_v4:
-                try:
-                    self._assigned_peer_ipv4[saved_peer_id] = ipaddress.IPv4Address(saved_v4)
-                except ValueError:
-                    pass
             if saved_iid6 is not None:
                 self._assigned_peer_iid6[saved_peer_id] = saved_iid6
+            if saved_v4:
+                try:
+                    parsed_v4 = ipaddress.IPv4Address(saved_v4)
+                except ValueError:
+                    continue
+                remapped_v4 = self._remap_or_allocate_ipv4(
+                    parsed_v4,
+                    set(self._assigned_peer_ipv4.values()),
+                    old_prefixlen=saved_v4_prefixes.get(saved_peer_id),
+                )
+                self._assigned_peer_ipv4[saved_peer_id] = remapped_v4
+                if remapped_v4 != parsed_v4 or saved_v4_prefixes.get(saved_peer_id) != self.config.ipv4_subnet.prefixlen:
+                    ipv6_str = None
+                    if saved_iid6 is not None:
+                        ipv6_str = str(
+                            ipaddress.IPv6Address(int(self.config.ipv6_prefix.network_address) | saved_iid6)
+                        )
+                    self.store.set_peer_address(
+                        saved_peer_id,
+                        str(remapped_v4),
+                        ipv6_str,
+                        ipv4_prefix=self.config.ipv4_subnet.prefixlen,
+                    )
         self.tun = TunDevice(config.tun_name, config.mtu)
         self.direct_writers: dict[str, object] = {}
         self._overlay_peer_index: dict[bytes, str] = {}
@@ -401,6 +420,10 @@ class Server:
             await asyncio.gather(*(listener.wait_closed() for listener in self._listeners), return_exceptions=True)
             self.tun.close()
             self.exit_node.close()
+            pd_delegated = getattr(self, "_pd_delegated", None)
+            pd_iface = getattr(self, "_pd_interface", None)
+            if getattr(self, "_pd_active", False) and pd_delegated is not None and pd_iface:
+                await PrefixDelegationClient(pd_iface).release(pd_delegated)
             self._flush_byte_counters()
             self.store.close()
 
@@ -2191,10 +2214,20 @@ class Server:
                 return sec.ipv4
         return None
 
+    def _active_ipv4_subnets(self) -> tuple[ipaddress.IPv4Network, ...]:
+        nets: list[ipaddress.IPv4Network] = []
+        subnet = getattr(getattr(self, "config", None), "ipv4_subnet", None)
+        if subnet is not None:
+            nets.append(subnet)
+        sec = getattr(self, "_secondary_exit_assignment", None)
+        if sec is not None:
+            nets.append(ipaddress.IPv4Network(f"{sec.ipv4}/{sec.ipv4_prefix}", strict=False))
+        return tuple(nets)
+
     async def _handle_multicast_peer_packet(
         self, packet: bytes, peer_id: str, *, local_deliver,
     ) -> bool:
-        if not is_allpeers_packet(packet):
+        if not is_allpeers_packet(packet, ipv4_subnets=self._active_ipv4_subnets()):
             return False
         dedup = getattr(self, "_multicast_dedup", None)
         if dedup is None:
@@ -2221,7 +2254,7 @@ class Server:
         immediate_packets = 0
         while True:
             packet = await self._read_tun()
-            if is_allpeers_packet(packet):
+            if is_allpeers_packet(packet, ipv4_subnets=self._active_ipv4_subnets()):
                 dedup = getattr(self, "_multicast_dedup", None)
                 if dedup is None:
                     dedup = PdMulticastDeduper()
@@ -2380,6 +2413,12 @@ class Server:
                 destination_peer,
             )
             return
+        if (
+            destination_peer is None
+            and self._is_overlay_destination(packet)
+            and not self._is_local_server_destination(packet)
+        ):
+            return
         self._queue_tun_packet(peer_id, packet)
 
     def _queue_tun_packet(self, peer_id: str, packet: bytes) -> None:
@@ -2470,6 +2509,24 @@ class Server:
             return self.config.target_peer
         return None
 
+    def _is_local_server_destination(self, packet: bytes) -> bool:
+        if not packet:
+            return False
+        version = packet[0] >> 4
+        if version == 4 and len(packet) >= 20:
+            dst = ipaddress.IPv4Address(packet[16:20])
+            if dst == getattr(self, "_active_server_ipv4", None):
+                return True
+            sec = getattr(self, "_secondary_exit_assignment", None)
+            return sec is not None and dst == sec.ipv4
+        if version == 6 and len(packet) >= 40:
+            dst = ipaddress.IPv6Address(packet[24:40])
+            if dst == getattr(self, "_active_server_ipv6", None):
+                return True
+            sec = getattr(self, "_secondary_exit_assignment", None)
+            return sec is not None and dst == sec.ipv6
+        return False
+
     def _is_overlay_destination(self, packet: bytes) -> bool:
         """Return whether *packet* is addressed to an IP inside our overlay networks."""
         if not packet:
@@ -2496,6 +2553,7 @@ class Server:
 
         delegated = await PrefixDelegationClient(interface).acquire()
         if delegated is None:
+            self._pd_delegated = None
             LOG.info(
                 "Upstream %s provided no DHCPv6-PD; using NAPT66 fallback",
                 interface,
@@ -2505,6 +2563,7 @@ class Server:
 
         subnet = slaac_subnet(delegated.prefix)
         if subnet is None:
+            self._pd_delegated = None
             LOG.warning(
                 "Delegated prefix %s is narrower than /64; using NAPT66 fallback",
                 delegated.prefix,
@@ -2512,6 +2571,7 @@ class Server:
             self._use_ipv6_fallback()
             return
 
+        self._pd_delegated = delegated
         self._active_ipv6_prefix = subnet
         self._active_server_ipv6 = router_address(subnet)
         self._pd_active = True
@@ -2529,6 +2589,7 @@ class Server:
         self._active_ipv6_prefix = self.config.ipv6_prefix
         self._active_server_ipv6 = self.config.server_ipv6
         self._pd_active = False
+        self._pd_delegated = None
         self._pd_consecutive_failures = 0
         self.exit_node.nat66_enabled = self.config.nat66
         self.exit_node.ipv6_overlay_prefix = self.config.ipv6_prefix
@@ -2537,7 +2598,9 @@ class Server:
     async def _pd_loop(self) -> None:
         max_consecutive_failures = 3
         while True:
-            await asyncio.sleep(60)
+            delegated = getattr(self, "_pd_delegated", None)
+            t1 = delegated.t1 if delegated is not None and delegated.t1 > 0 else 60
+            await asyncio.sleep(min(max(t1, 30), 300))
             await self._refresh_pd_once(max_consecutive_failures)
 
     async def _refresh_pd_once(self, max_consecutive_failures: int = 3) -> None:
@@ -2548,7 +2611,7 @@ class Server:
                 await self._switch_to_ipv6_fallback()
             return
 
-        delegated = await PrefixDelegationClient(interface).acquire()
+        delegated = await PrefixDelegationClient(interface).refresh(getattr(self, "_pd_delegated", None))
         subnet = slaac_subnet(delegated.prefix) if delegated else None
 
         if subnet is None:
@@ -2570,6 +2633,7 @@ class Server:
             return
 
         self._pd_consecutive_failures = 0
+        self._pd_delegated = delegated
 
         if self._pd_active and subnet == self._active_ipv6_prefix:
             return
@@ -2658,28 +2722,59 @@ class Server:
             if ((iid >> 24) & 0xFFFF) != 0xFFFE and iid not in {0, 1} and iid not in used:
                 return iid
 
+    def _is_valid_peer_ipv4(
+        self,
+        addr: ipaddress.IPv4Address,
+        used: set[ipaddress.IPv4Address],
+    ) -> bool:
+        server_ipv4 = getattr(self, "_active_server_ipv4", None)
+        if server_ipv4 is None:
+            server_ipv4 = getattr(self.config, "server_ipv4", None)
+        return (
+            addr in self.config.ipv4_subnet
+            and addr != self.config.ipv4_subnet.network_address
+            and addr != self.config.ipv4_subnet.broadcast_address
+            and addr != server_ipv4
+            and addr not in used
+        )
+
+    def _remap_or_allocate_ipv4(
+        self,
+        existing: ipaddress.IPv4Address,
+        used: set[ipaddress.IPv4Address],
+        *,
+        old_prefixlen: int | None = None,
+    ) -> ipaddress.IPv4Address:
+        if (
+            (old_prefixlen is None or old_prefixlen == self.config.ipv4_subnet.prefixlen)
+            and self._is_valid_peer_ipv4(existing, used)
+        ):
+            return existing
+        return self._random_ipv4_host(used)
+
     def _random_ipv4_host(self, used: set[ipaddress.IPv4Address]) -> ipaddress.IPv4Address:
         start = int(self.config.pool_start)
         end = int(self.config.pool_end)
         span = end - start + 1
         for _ in range(min(span * 2, 512)):
             candidate = ipaddress.IPv4Address(start + secrets.randbelow(span))
-            if candidate != self._active_server_ipv4 and candidate not in used:
+            if self._is_valid_peer_ipv4(candidate, used):
                 return candidate
         for raw in range(start, end + 1):
             candidate = ipaddress.IPv4Address(raw)
-            if candidate != self._active_server_ipv4 and candidate not in used:
+            if self._is_valid_peer_ipv4(candidate, used):
                 return candidate
         raise RuntimeError("No free IPv4 addresses available in configured pool")
 
     def _assignment_for_peer(self, peer_id: str) -> PeerAddressAssignment:
-        changed = False
+        used_v4 = {addr for pid, addr in self._assigned_peer_ipv4.items() if pid != peer_id}
         ipv4 = self._assigned_peer_ipv4.get(peer_id)
         if ipv4 is None:
-            used_v4 = set(self._assigned_peer_ipv4.values())
             ipv4 = self._random_ipv4_host(used_v4)
             self._assigned_peer_ipv4[peer_id] = ipv4
-            changed = True
+        elif not self._is_valid_peer_ipv4(ipv4, used_v4):
+            ipv4 = self._remap_or_allocate_ipv4(ipv4, used_v4)
+            self._assigned_peer_ipv4[peer_id] = ipv4
         iid6 = self._assigned_peer_iid6.get(peer_id)
         if iid6 is None:
             used_v6 = set(self._assigned_peer_iid6.values())
@@ -2687,7 +2782,12 @@ class Server:
             self._assigned_peer_iid6[peer_id] = iid6
             changed = True
         ipv6 = ipaddress.IPv6Address(int(self._active_ipv6_prefix.network_address) | iid6)
-        self.store.set_peer_address(peer_id, str(ipv4), str(ipv6))
+        self.store.set_peer_address(
+            peer_id,
+            str(ipv4),
+            str(ipv6),
+            ipv4_prefix=self.config.ipv4_subnet.prefixlen,
+        )
         dns_v4: tuple[str, ...] = ()
         dns_v6: tuple[str, ...] = ()
         if self.config.exit_node_enabled:

@@ -567,15 +567,45 @@ fun isPdMulticastIpv6(packet: ByteArray, length: Int = packet.size): Boolean {
     return true
 }
 
-fun isAllPeersIpv4(packet: ByteArray, length: Int = packet.size): Boolean {
+fun isIpv4BroadcastInSubnet(dstIpv4: ByteArray, subnetIp: Inet4Address, prefixLen: Int): Boolean {
+    if (dstIpv4.size < 4 || prefixLen !in 0..32) return false
+    val subnetBytes = subnetIp.address
+    val mask = if (prefixLen == 0) 0 else (-1 shl (32 - prefixLen))
+    val dstInt = ((dstIpv4[0].toInt() and 0xFF) shl 24) or
+        ((dstIpv4[1].toInt() and 0xFF) shl 16) or
+        ((dstIpv4[2].toInt() and 0xFF) shl 8) or
+        (dstIpv4[3].toInt() and 0xFF)
+    val subInt = ((subnetBytes[0].toInt() and 0xFF) shl 24) or
+        ((subnetBytes[1].toInt() and 0xFF) shl 16) or
+        ((subnetBytes[2].toInt() and 0xFF) shl 8) or
+        (subnetBytes[3].toInt() and 0xFF)
+    val broadcastInt = (subInt and mask) or mask.inv()
+    return dstInt == broadcastInt
+}
+
+fun isAllPeersIpv4(
+    packet: ByteArray,
+    length: Int = packet.size,
+    ipv4Subnets: List<Pair<Inet4Address, Int>>? = null,
+): Boolean {
     if (length < 20 || (packet[0].toInt() ushr 4) != 4) return false
     val proto = packet[9].toInt() and 0xFF
     if (proto != 1 && proto != 17) return false
+    if (ipv4Subnets != null) {
+        val dst = packet.copyOfRange(16, 20)
+        return ipv4Subnets.any { (subnetIp, prefixLen) ->
+            isIpv4BroadcastInSubnet(dst, subnetIp, prefixLen)
+        }
+    }
     return (packet[19].toInt() and 0xFF) == 255
 }
 
-fun isAllPeersPacket(packet: ByteArray, length: Int = packet.size): Boolean =
-    isPdMulticastIpv6(packet, length) || isAllPeersIpv4(packet, length)
+fun isAllPeersPacket(
+    packet: ByteArray,
+    length: Int = packet.size,
+    ipv4Subnets: List<Pair<Inet4Address, Int>>? = null,
+): Boolean =
+    isPdMulticastIpv6(packet, length) || isAllPeersIpv4(packet, length, ipv4Subnets)
 
 private fun updateChecksum16(oldChecksum: Int, oldBytes: ByteArray, oldOffset: Int, newBytes: ByteArray, byteLen: Int = 16): Int {
     var acc = oldChecksum.inv() and 0xFFFF

@@ -261,10 +261,58 @@ def _resolve_peer(config: LinuxConfig, value: str, use_peer_id: bool) -> str:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    epilog = """Commands:
+  status                 Show service, tunnel, coordinator, and address status
+  peers                  List known peers and direct transport state
+  leases                 List active IPv4/IPv6 address assignments
+  sessions               List active peer sessions
+  addresses              List persisted peer overlay addresses
+  transport              Show direct transport endpoints and port pools
+  stats                  Show per-peer RX/TX byte counters
+  ping TARGET            Send an in-band TPCP/2 PING to TARGET
+  rename [TARGET]        Set device display name (or --automatic)
+
+Flags:
+  --peer-id              Select TARGET by Peer-ID instead of Device Name
+  --automatic            With rename, restore the automatic Linux hostname
+
+--change-settings KEY=VALUE ... (updates server.toml or client.toml):
+  If a key is unique across sections you can omit the prefix (e.g. prefix=fc00::/64);
+  if ambiguous, use section.key=value (e.g. ipv4.server=172.16.0.1).
+
+  Server (server.toml) sections & keys:
+    [ipv4]        subnet, server, pool_start, pool_end, lease_seconds
+    [ipv6]        prefix, server, ra_interval_seconds, router_lifetime_seconds,
+                  preferred_lifetime_seconds, valid_lifetime_seconds
+    [exit_node]   enabled (true|false)
+    [dns]         servers (e.g. ["1.1.1.1", "2606:4700:4700::1111"])
+    [coordinator] host, port, connect_timeout_seconds, reconnect_delay_seconds,
+                  heartbeat_seconds, use_ip_addresses, ipv4, ipv6
+    [identity]    network, peer_id, secret
+    [direct]      ipv4, ipv6, port
+    [interface]   name, mtu
+    [storage]     db
+
+  Client (client.toml) sections & keys:
+    [client]      target_peer
+    [routing]     default_route (true|false)
+    [coordinator] host, port, connect_timeout_seconds, reconnect_delay_seconds,
+                  heartbeat_seconds, use_ip_addresses, ipv4, ipv6
+    [identity]    network, peer_id, secret
+    [direct]      ipv4, ipv6, port
+    [interface]   name, mtu
+    [storage]     db
+
+Examples:
+  sudo tcppeer --change-settings ipv4.subnet=172.16.0.0/16 ipv4.server=172.16.0.1 ipv4.pool_start=172.16.0.10 ipv4.pool_end=172.16.255.250
+  sudo tcppeer --change-settings prefix=fc00:1::/64 exit_node.enabled=false
+  sudo tcppeer --instance 2 --change-settings client.target_peer=my-exit-node
+"""
     parser = argparse.ArgumentParser(
         description="Inspect TCPeer Linux server or client state",
-        usage="tcppeer [--config CONFIG] COMMAND [TARGET]",
-        epilog="(--peer-id: Optional. Use Peer ID instead of Device Name.)",
+        usage="tcppeer [--config CONFIG] [--instance NAME] [OPTIONS] [COMMAND [TARGET]]",
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--config", help="configuration file (auto-detects server.toml or client.toml by default)")
     parser.add_argument("--instance", help="named instance suffix (e.g. 'work' for server-work.toml / client-work.toml)")
@@ -278,7 +326,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--change-settings", nargs="+", metavar="KEY=VALUE",
-        help="update one or more config settings (e.g. prefix=fc00::/64 routing.default_route=true)",
+        help="update one or more config settings (see list below)",
     )
     parser.add_argument("command", nargs="?", choices=("status", "peers", "leases", "sessions", "addresses", "transport", "stats", "ping", "rename"))
     parser.add_argument("target", nargs="?", help="Device name, or a Peer-ID when --peer-id is used")
