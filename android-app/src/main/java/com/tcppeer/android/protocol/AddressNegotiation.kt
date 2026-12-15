@@ -74,15 +74,15 @@ object AddressNegotiation {
     }
 
     fun encodeAddrReq(peerId: String): ByteArray =
-        encodeTpapGetIpv4(peerId, mode = "initial") + encodeTpapGetIpv6(peerId, mode = "initial")
+        encodeTpapGetIpv6(peerId, mode = "initial") + encodeTpapGetIpv4(peerId, mode = "initial")
 
     fun encodeGetAddr(
         peerId: String,
         currentIpv4: String? = null,
         currentIpv6: String? = null,
     ): ByteArray =
-        encodeTpapGetIpv4(peerId, mode = "refresh", currentIpv4 = currentIpv4) +
-            encodeTpapGetIpv6(peerId, mode = "refresh", currentIpv6 = currentIpv6)
+        encodeTpapGetIpv6(peerId, mode = "refresh", currentIpv6 = currentIpv6) +
+            encodeTpapGetIpv4(peerId, mode = "refresh", currentIpv4 = currentIpv4)
 
     fun parseTpapReplyIpv4(message: ControlMessage): Ipv4AddressAssignment {
         if (message.command != "TPAP-REPLY" || message.field("IP-Protocol")?.trim()?.lowercase() != "ipv4") {

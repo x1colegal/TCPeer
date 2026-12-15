@@ -136,7 +136,7 @@ def encode_tpap_get_ipv6(
 
 
 def encode_addr_req(peer_id: str) -> bytes:
-    return encode_tpap_get_ipv4(peer_id, mode="initial") + encode_tpap_get_ipv6(peer_id, mode="initial")
+    return encode_tpap_get_ipv6(peer_id, mode="initial") + encode_tpap_get_ipv4(peer_id, mode="initial")
 
 
 def encode_get_addr(
@@ -146,8 +146,8 @@ def encode_get_addr(
     current_ipv6: str | None = None,
 ) -> bytes:
     return (
-        encode_tpap_get_ipv4(peer_id, mode="refresh", current_ipv4=current_ipv4)
-        + encode_tpap_get_ipv6(peer_id, mode="refresh", current_ipv6=current_ipv6)
+        encode_tpap_get_ipv6(peer_id, mode="refresh", current_ipv6=current_ipv6)
+        + encode_tpap_get_ipv4(peer_id, mode="refresh", current_ipv4=current_ipv4)
     )
 
 
@@ -191,7 +191,7 @@ def encode_tpap_reply_ipv6(
 
 
 def encode_addr_info(assignment: PeerAddressAssignment, *, reason: str = "initial") -> bytes:
-    return encode_tpap_reply_ipv4(assignment, reason=reason) + encode_tpap_reply_ipv6(assignment, reason=reason)
+    return encode_tpap_reply_ipv6(assignment, reason=reason) + encode_tpap_reply_ipv4(assignment, reason=reason)
 
 
 def _parse_csv_ips(raw: str | None, version: int) -> tuple[str, ...]:

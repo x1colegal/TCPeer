@@ -2,6 +2,11 @@
 
 All notable changes to TCPeer are documented in this file.
 
+## [1.0-beta.134] - 2026-12-15
+
+### Changed
+- Send IPv6 before IPv4 in TPAP/1 `TPAP-GET` and `TPAP-REPLY` sequences across Python and Android.
+
 ## [1.0-beta.133] - 2026-12-15
 
 ### Changed

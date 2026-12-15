@@ -77,6 +77,7 @@ class MultiExitNodeTpcpTests(unittest.TestCase):
         self.assertIn(b"TPCP/2 TPAP-GET\r\n", bytes(written))
         self.assertIn(b"IP-Protocol: IPv4\r\n", bytes(written))
         self.assertIn(b"IP-Protocol: IPv6\r\n", bytes(written))
+        self.assertLess(bytes(written).index(b"IP-Protocol: IPv6\r\n"), bytes(written).index(b"IP-Protocol: IPv4\r\n"))
 
         assignment = PeerAddressAssignment(
             ipv4=ipaddress.IPv4Address("10.50.0.77"),
@@ -210,6 +211,7 @@ class ClientSecondaryExitNodeTpcpTests(unittest.TestCase):
         self.assertIn(b"TPCP/2 TPAP-GET\r\n", bytes(written))
         self.assertIn(b"IP-Protocol: IPv4\r\n", bytes(written))
         self.assertIn(b"IP-Protocol: IPv6\r\n", bytes(written))
+        self.assertLess(bytes(written).index(b"IP-Protocol: IPv6\r\n"), bytes(written).index(b"IP-Protocol: IPv4\r\n"))
 
         sec_v1 = PeerAddressAssignment(
             ipv4=ipaddress.IPv4Address("10.60.0.22"),

@@ -2836,10 +2836,10 @@ class Server:
                 ipv4_prefix=self.config.ipv4_subnet.prefixlen,
             )
             response = b""
-            if send_v4:
-                response += encode_tpap_reply_ipv4(assignment, reason=reason)
             if send_v6:
                 response += encode_tpap_reply_ipv6(assignment, reason=reason)
+            if send_v4:
+                response += encode_tpap_reply_ipv4(assignment, reason=reason)
             if not response:
                 continue
             try:

@@ -707,10 +707,10 @@ The direct TCP socket itself is protected from the VPN so that TCPeer does not t
 
 TCPeer assigns IPv4 and IPv6 overlay addresses separately over the direct TCP stream using **TPAP/1** (TCPeer Address Protocol) inside **TPCP/2** instead of inner DHCPv4 or ICMPv6 RS/RA:
 
-1. On initial connect, the client sends two `TPCP/2 TPAP-GET` messages (`Protocol: TPAP/1`, `IP-Protocol: IPv4` and `IP-Protocol: IPv6`, `Peer-ID`, `Mode: initial`).
-2. The Exit Node assigns a random IPv4 host from `[ipv4] pool_start..pool_end` (excluding the subnet broadcast address) and a random full-octet 64-bit IPv6 Interface ID (excluding `::616c:6c70:6565:7273`) combined with the active `/64` prefix, replying separately with `TPCP/2 TPAP-REPLY`:
-   - `IP-Protocol: IPv4` (`Protocol: TPAP/1`, `Reason`, `IPv4`, `IPv4-Gateway`, `DNS-IPv4`, `Default-Route`)
+1. On initial connect, the client sends two `TPCP/2 TPAP-GET` messages (`Protocol: TPAP/1`, `IP-Protocol: IPv6` first and `IP-Protocol: IPv4` second, `Peer-ID`, `Mode: initial`).
+2. The Exit Node assigns a random full-octet 64-bit IPv6 Interface ID (excluding `::616c:6c70:6565:7273`) combined with the active `/64` prefix and a random IPv4 host from `[ipv4] pool_start..pool_end` (excluding the subnet broadcast address), replying separately with `TPCP/2 TPAP-REPLY`:
    - `IP-Protocol: IPv6` (`Protocol: TPAP/1`, `Reason`, `IPv6`, `IPv6-Gateway`, `IPv6-Prefix`, `DNS-IPv6`, `Default-Route`)
+   - `IP-Protocol: IPv4` (`Protocol: TPAP/1`, `Reason`, `IPv4`, `IPv4-Gateway`, `DNS-IPv4`, `Default-Route`)
 3. Every 30 seconds, the client sends `TPAP-GET` (`IP-Protocol: IPv4` and `IPv6`) with `Mode: refresh` (`Current-IPv4` / `Current-IPv6`). Both Linux Server and Linux Client also reload their `.toml` config every 15 seconds, so changes to `[ipv4]`, `[ipv6]`, `[exit_node]`, or `[dns]` take effect immediately and push `TPAP-REPLY` (`Reason: block-change`) to connected peers.
 
 When multiple Exit Nodes exist on a PeerNet, a secondary Exit Node negotiates an additional overlay address via `TPAP-GET` from the primary Exit Node without removing its own server IPs, and Linux/Android clients can likewise negotiate secondary `TPAP-REPLY` addresses with other online Exit Nodes while keeping their primary `target_peer` configuration intact.

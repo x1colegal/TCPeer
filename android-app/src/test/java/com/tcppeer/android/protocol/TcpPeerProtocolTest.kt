@@ -140,6 +140,7 @@ class TcpPeerProtocolTest {
         assertTrue(req.contains("TPCP/2 TPAP-GET\r\n"))
         assertTrue(req.contains("IP-Protocol: IPv4\r\n"))
         assertTrue(req.contains("IP-Protocol: IPv6\r\n"))
+        assertTrue(req.indexOf("IP-Protocol: IPv6\r\n") < req.indexOf("IP-Protocol: IPv4\r\n"))
         assertTrue(get.contains("Mode: refresh\r\n"))
     }
 

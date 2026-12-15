@@ -61,6 +61,7 @@ class AddressNegotiationTest {
         assertTrue(req.contains("TPCP/2 TPAP-GET\r\n"))
         assertTrue(req.contains("IP-Protocol: IPv4\r\n"))
         assertTrue(req.contains("IP-Protocol: IPv6\r\n"))
+        assertTrue(req.indexOf("IP-Protocol: IPv6\r\n") < req.indexOf("IP-Protocol: IPv4\r\n"))
         assertTrue(req.contains("Protocol: TPAP/1\r\n"))
         assertTrue(req.contains("Peer-ID: phone-1\r\n"))
         assertTrue(req.contains("Mode: initial\r\n"))
