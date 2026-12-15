@@ -954,7 +954,10 @@ class Server:
         if peer_id is not None and peer_id != self._primary_exit_peer_id:
             return
         old_assignment = self._secondary_exit_assignment
-        if control.command == "TPAP-REPLY-IPV4":
+        if control.command != "TPAP-REPLY":
+            return
+        ip_proto = (control.get("IP-Protocol") or "").strip().lower()
+        if ip_proto == "ipv4":
             v4 = parse_tpap_reply_ipv4(control)
             self._secondary_pending_v4 = v4
             if old_assignment is not None:
@@ -963,7 +966,7 @@ class Server:
                 assignment = combine_tpap_assignments(v4, self._secondary_pending_v6)
             else:
                 return
-        elif control.command == "TPAP-REPLY-IPV6":
+        elif ip_proto == "ipv6":
             v6 = parse_tpap_reply_ipv6(control)
             self._secondary_pending_v6 = v6
             if old_assignment is not None:
@@ -1778,19 +1781,22 @@ class Server:
                 future.set_result(timestamp_ns)
 
         async def handle_addr_control(control: ControlMessage) -> None:
-            if control.command in {"TPAP-REPLY-IPV4", "TPAP-REPLY-IPV6"}:
+            if control.command == "TPAP-REPLY":
                 handler = getattr(self, "_handle_addr_info", None)
                 if handler is not None:
                     await handler(control, peer_id=peer_id)
                 return
-            if control.command not in {"TPAP-GET-IPV4", "TPAP-GET-IPV6"}:
+            if control.command != "TPAP-GET":
+                return
+            ip_proto = (control.get("IP-Protocol") or "").strip().lower()
+            if ip_proto not in {"ipv4", "ipv6"}:
                 return
             assignment = self._assignment_for_peer(peer_id)
             mode = (control.get("Mode") or "initial").strip().lower()
             reason = "refresh" if mode == "refresh" else "initial"
             response = (
                 encode_tpap_reply_ipv4(assignment, reason=reason)
-                if control.command == "TPAP-GET-IPV4"
+                if ip_proto == "ipv4"
                 else encode_tpap_reply_ipv6(assignment, reason=reason)
             )
             writer.write(response)

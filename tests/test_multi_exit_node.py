@@ -74,8 +74,9 @@ class MultiExitNodeTpcpTests(unittest.TestCase):
 
         asyncio.run(server._resolve_exit_node_ip_conflict("exit-a", "10.50.0.1", "2001:f00d:beef:7f00::1"))
         self.assertEqual(server._primary_exit_peer_id, "exit-a")
-        self.assertIn(b"TPCP/2 TPAP-GET-IPV4\r\n", bytes(written))
-        self.assertIn(b"TPCP/2 TPAP-GET-IPV6\r\n", bytes(written))
+        self.assertIn(b"TPCP/2 TPAP-GET\r\n", bytes(written))
+        self.assertIn(b"IP-Protocol: IPv4\r\n", bytes(written))
+        self.assertIn(b"IP-Protocol: IPv6\r\n", bytes(written))
 
         assignment = PeerAddressAssignment(
             ipv4=ipaddress.IPv4Address("10.50.0.77"),
@@ -111,7 +112,7 @@ class MultiExitNodeTpcpTests(unittest.TestCase):
 
         written.clear()
         asyncio.run(server._before_direct_data(None, writer, "exit-a"))
-        self.assertIn(b"TPCP/2 TPAP-GET-IPV4\r\n", bytes(written))
+        self.assertIn(b"TPCP/2 TPAP-GET\r\n", bytes(written))
         self.assertIn(b"Mode: refresh\r\n", bytes(written))
 
     def test_primary_exit_node_ignores_secondary(self) -> None:
@@ -206,8 +207,9 @@ class ClientSecondaryExitNodeTpcpTests(unittest.TestCase):
         writer = SimpleNamespace(write=lambda d: written.extend(d), drain=AsyncMock())
 
         asyncio.run(client._before_direct_data(None, writer, "exit-2"))
-        self.assertIn(b"TPCP/2 TPAP-GET-IPV4\r\n", bytes(written))
-        self.assertIn(b"TPCP/2 TPAP-GET-IPV6\r\n", bytes(written))
+        self.assertIn(b"TPCP/2 TPAP-GET\r\n", bytes(written))
+        self.assertIn(b"IP-Protocol: IPv4\r\n", bytes(written))
+        self.assertIn(b"IP-Protocol: IPv6\r\n", bytes(written))
 
         sec_v1 = PeerAddressAssignment(
             ipv4=ipaddress.IPv4Address("10.60.0.22"),

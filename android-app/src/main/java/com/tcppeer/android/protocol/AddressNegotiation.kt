@@ -46,13 +46,14 @@ object AddressNegotiation {
     ): ByteArray {
         val fields = linkedMapOf(
             "Protocol" to TPAP_PROTOCOL_VERSION,
+            "IP-Protocol" to "IPv4",
             "Peer-ID" to peerId,
             "Mode" to mode,
         )
         if (!currentIpv4.isNullOrBlank()) {
             fields["Current-IPv4"] = currentIpv4
         }
-        return ControlMessage("TPAP-GET-IPV4", fields).encode()
+        return ControlMessage("TPAP-GET", fields).encode()
     }
 
     fun encodeTpapGetIpv6(
@@ -62,13 +63,14 @@ object AddressNegotiation {
     ): ByteArray {
         val fields = linkedMapOf(
             "Protocol" to TPAP_PROTOCOL_VERSION,
+            "IP-Protocol" to "IPv6",
             "Peer-ID" to peerId,
             "Mode" to mode,
         )
         if (!currentIpv6.isNullOrBlank()) {
             fields["Current-IPv6"] = currentIpv6
         }
-        return ControlMessage("TPAP-GET-IPV6", fields).encode()
+        return ControlMessage("TPAP-GET", fields).encode()
     }
 
     fun encodeAddrReq(peerId: String): ByteArray =
@@ -83,8 +85,8 @@ object AddressNegotiation {
             encodeTpapGetIpv6(peerId, mode = "refresh", currentIpv6 = currentIpv6)
 
     fun parseTpapReplyIpv4(message: ControlMessage): Ipv4AddressAssignment {
-        if (message.command != "TPAP-REPLY-IPV4") {
-            throw ProtocolException("Expected TPAP-REPLY-IPV4, got ${message.command}")
+        if (message.command != "TPAP-REPLY" || message.field("IP-Protocol")?.trim()?.lowercase() != "ipv4") {
+            throw ProtocolException("Expected TPAP-REPLY IPv4, got ${message.command} (${message.field("IP-Protocol")})")
         }
         val (ipv4, ipv4PrefixLength) = parseIpv4Cidr(message.field("IPv4"))
         val ipv4Gateway = parseIpv4(message.field("IPv4-Gateway"), "IPv4-Gateway")
@@ -104,8 +106,8 @@ object AddressNegotiation {
     }
 
     fun parseTpapReplyIpv6(message: ControlMessage): Ipv6AddressAssignment {
-        if (message.command != "TPAP-REPLY-IPV6") {
-            throw ProtocolException("Expected TPAP-REPLY-IPV6, got ${message.command}")
+        if (message.command != "TPAP-REPLY" || message.field("IP-Protocol")?.trim()?.lowercase() != "ipv6") {
+            throw ProtocolException("Expected TPAP-REPLY IPv6, got ${message.command} (${message.field("IP-Protocol")})")
         }
         val (ipv6, ipv6PrefixLength) = parseIpv6Cidr(message.field("IPv6"))
         val ipv6Gateway = parseIpv6(message.field("IPv6-Gateway"), "IPv6-Gateway")

@@ -2447,10 +2447,10 @@ class TcpPeerVpnService : VpnService() {
     }
 
     private fun handleSecondaryAddrControl(peerId: String, message: ControlMessage) {
-        if (!isSecondaryExitNode(peerId)) return
+        if (!isSecondaryExitNode(peerId) || message.command != "TPAP-REPLY") return
         val existing = secondaryAddressAssignments[peerId]
-        val updated = when (message.command) {
-            "TPAP-REPLY-IPV4" -> {
+        val updated = when (message.field("IP-Protocol")?.trim()?.lowercase()) {
+            "ipv4" -> {
                 val v4 = AddressNegotiation.parseTpapReplyIpv4(message)
                 secondaryPendingV4[peerId] = v4
                 if (existing != null) {
@@ -2460,7 +2460,7 @@ class TcpPeerVpnService : VpnService() {
                     AddressNegotiation.combineTpapAssignments(v4, v6)
                 }
             }
-            "TPAP-REPLY-IPV6" -> {
+            "ipv6" -> {
                 val v6 = AddressNegotiation.parseTpapReplyIpv6(message)
                 secondaryPendingV6[peerId] = v6
                 if (existing != null) {
@@ -2513,9 +2513,11 @@ class TcpPeerVpnService : VpnService() {
                 input,
                 output,
                 addrControl = { message ->
-                    when (message.command) {
-                        "TPAP-REPLY-IPV4" -> pendingV4 = AddressNegotiation.parseTpapReplyIpv4(message)
-                        "TPAP-REPLY-IPV6" -> pendingV6 = AddressNegotiation.parseTpapReplyIpv6(message)
+                    if (message.command == "TPAP-REPLY") {
+                        when (message.field("IP-Protocol")?.trim()?.lowercase()) {
+                            "ipv4" -> pendingV4 = AddressNegotiation.parseTpapReplyIpv4(message)
+                            "ipv6" -> pendingV6 = AddressNegotiation.parseTpapReplyIpv6(message)
+                        }
                     }
                 },
                 returnOnAddrControl = true,
@@ -2898,13 +2900,13 @@ class TcpPeerVpnService : VpnService() {
                     { lastDataPlanePong.set(System.nanoTime()) },
                     addrControl = { message ->
                         val cur = currentAddressAssignment
-                        val updated = if (cur != null) {
-                            when (message.command) {
-                                "TPAP-REPLY-IPV4" -> AddressNegotiation.mergeTpapIpv4(
+                        val updated = if (cur != null && message.command == "TPAP-REPLY") {
+                            when (message.field("IP-Protocol")?.trim()?.lowercase()) {
+                                "ipv4" -> AddressNegotiation.mergeTpapIpv4(
                                     cur,
                                     AddressNegotiation.parseTpapReplyIpv4(message),
                                 )
-                                "TPAP-REPLY-IPV6" -> AddressNegotiation.mergeTpapIpv6(
+                                "ipv6" -> AddressNegotiation.mergeTpapIpv6(
                                     cur,
                                     AddressNegotiation.parseTpapReplyIpv6(message),
                                 )

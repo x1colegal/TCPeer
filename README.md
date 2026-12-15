@@ -31,7 +31,7 @@ TCPeer currently provides:
 - In-band TPCP data-plane keepalive
 - Linux TUN interface
 - Native Android `VpnService` client
-- Stateless TPAP/1 (TCPeer Address Protocol) over TPCP/2 with separate IPv4/IPv6 negotiation (`TPAP-GET-IPv4`, `TPAP-GET-IPv6`, `TPAP-REPLY-IPv4`, `TPAP-REPLY-IPv6`, 30s refresh, and proactive `block-change` pushes)
+- Stateless TPAP/1 (TCPeer Address Protocol) over TPCP/2 with separate IPv4/IPv6 negotiation (`TPAP-GET` / `TPAP-REPLY` with `IP-Protocol: IPv4 | IPv6`, 30s refresh, and proactive `block-change` pushes)
 - Live 15s config reload on Linux Server and Client (`server.toml` / `client.toml`) so subnet, prefix, DNS, and Exit Node changes apply without restarting services
 - In-band PeerNet All Peers UDP/ICMP(v6) multicast to `<PD>::616c:6c70:6565:7273` (`allpeers` in ASCII) and `<ipv4_subnet>.broadcast_address` (e.g. `172.16.255.255` for `/16`, `10.50.0.255` for `/24`)
 - Custom IPv4 PeerNet subnet sizes (`/16`, `/24`, etc.) with automatic prefix remapping when changing blocks
@@ -623,7 +623,7 @@ Linux can also join a PeerNet as a non-routing client. It reuses the same TCP
 endpoint discovery, TCP4/TCP6 simultaneous-open, deterministic direct-socket
 arbitration, raw-IP stream, mesh, and TPP implementation as the Exit Node.
 
-The selected `target_peer` must provide TPAP/1 over TPCP/2 address negotiation (`TPAP-GET-IPv4`/`TPAP-GET-IPv6` -> `TPAP-REPLY-IPv4`/`TPAP-REPLY-IPv6`) so the client
+The selected `target_peer` must provide TPAP/1 over TPCP/2 address negotiation (`TPAP-GET` -> `TPAP-REPLY` with `IP-Protocol: IPv4 | IPv6`) so the client
 can receive its overlay addresses. With `routing.use_exit_node = false`, only
 the learned PeerNet IPv4 and IPv6 prefixes use `tcppeer0`; normal Internet and
 DNS stay on the Linux host's upstream network. With it enabled, IPv4/IPv6
@@ -706,13 +706,13 @@ The direct TCP socket itself is protected from the VPN so that TCPeer does not t
 
 TCPeer assigns IPv4 and IPv6 overlay addresses separately over the direct TCP stream using **TPAP/1** (TCPeer Address Protocol) inside **TPCP/2** instead of inner DHCPv4 or ICMPv6 RS/RA:
 
-1. On initial connect, the client sends `TPCP/2 TPAP-GET-IPv4` and `TPCP/2 TPAP-GET-IPv6` (`Protocol: TPAP/1`, `Peer-ID`, `Mode: initial`).
-2. The Exit Node assigns a random IPv4 host from `[ipv4] pool_start..pool_end` (excluding the subnet broadcast address) and a random full-octet 64-bit IPv6 Interface ID (excluding `::616c:6c70:6565:7273`) combined with the active `/64` prefix, replying separately with:
-   - `TPCP/2 TPAP-REPLY-IPv4` (`Protocol: TPAP/1`, `Reason`, `IPv4`, `IPv4-Gateway`, `DNS-IPv4`, `Default-Route`)
-   - `TPCP/2 TPAP-REPLY-IPv6` (`Protocol: TPAP/1`, `Reason`, `IPv6`, `IPv6-Gateway`, `IPv6-Prefix`, `DNS-IPv6`, `Default-Route`)
-3. Every 30 seconds, the client sends `TPAP-GET-IPv4` and `TPAP-GET-IPv6` with `Mode: refresh` (`Current-IPv4` / `Current-IPv6`). Both Linux Server and Linux Client also reload their `.toml` config every 15 seconds, so changes to `[ipv4]`, `[ipv6]`, `[exit_node]`, or `[dns]` take effect immediately and push `TPAP-REPLY-IPv4` / `TPAP-REPLY-IPv6` (`Reason: block-change`) to connected peers.
+1. On initial connect, the client sends two `TPCP/2 TPAP-GET` messages (`Protocol: TPAP/1`, `IP-Protocol: IPv4` and `IP-Protocol: IPv6`, `Peer-ID`, `Mode: initial`).
+2. The Exit Node assigns a random IPv4 host from `[ipv4] pool_start..pool_end` (excluding the subnet broadcast address) and a random full-octet 64-bit IPv6 Interface ID (excluding `::616c:6c70:6565:7273`) combined with the active `/64` prefix, replying separately with `TPCP/2 TPAP-REPLY`:
+   - `IP-Protocol: IPv4` (`Protocol: TPAP/1`, `Reason`, `IPv4`, `IPv4-Gateway`, `DNS-IPv4`, `Default-Route`)
+   - `IP-Protocol: IPv6` (`Protocol: TPAP/1`, `Reason`, `IPv6`, `IPv6-Gateway`, `IPv6-Prefix`, `DNS-IPv6`, `Default-Route`)
+3. Every 30 seconds, the client sends `TPAP-GET` (`IP-Protocol: IPv4` and `IPv6`) with `Mode: refresh` (`Current-IPv4` / `Current-IPv6`). Both Linux Server and Linux Client also reload their `.toml` config every 15 seconds, so changes to `[ipv4]`, `[ipv6]`, `[exit_node]`, or `[dns]` take effect immediately and push `TPAP-REPLY` (`Reason: block-change`) to connected peers.
 
-When multiple Exit Nodes exist on a PeerNet, a secondary Exit Node negotiates an additional overlay address via `TPAP-GET-IPv4` / `TPAP-GET-IPv6` from the primary Exit Node without removing its own server IPs, and Linux/Android clients can likewise negotiate secondary `TPAP-REPLY-IPv4` / `TPAP-REPLY-IPv6` addresses with other online Exit Nodes while keeping their primary `target_peer` configuration intact.
+When multiple Exit Nodes exist on a PeerNet, a secondary Exit Node negotiates an additional overlay address via `TPAP-GET` from the primary Exit Node without removing its own server IPs, and Linux/Android clients can likewise negotiate secondary `TPAP-REPLY` addresses with other online Exit Nodes while keeping their primary `target_peer` configuration intact.
 
 ### PeerNet All Peers Multicast
 

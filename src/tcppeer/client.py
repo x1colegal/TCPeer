@@ -253,9 +253,12 @@ class Client(Server):
 
         def on_addr(control: ControlMessage) -> None:
             nonlocal assignment, pending_v4, pending_v6
-            if control.command == "TPAP-REPLY-IPV4":
+            if control.command != "TPAP-REPLY":
+                return
+            ip_proto = (control.get("IP-Protocol") or "").strip().lower()
+            if ip_proto == "ipv4":
                 pending_v4 = parse_tpap_reply_ipv4(control)
-            elif control.command == "TPAP-REPLY-IPV6":
+            elif ip_proto == "ipv6":
                 pending_v6 = parse_tpap_reply_ipv6(control)
             if pending_v4 is not None and pending_v6 is not None:
                 assignment = combine_tpap_assignments(pending_v4, pending_v6)
@@ -269,11 +272,14 @@ class Client(Server):
         await self._apply_address_assignment(assignment)
 
     async def _handle_addr_info(self, control: ControlMessage, peer_id: str | None = None) -> None:
+        if control.command != "TPAP-REPLY":
+            return
+        ip_proto = (control.get("IP-Protocol") or "").strip().lower()
         if peer_id is not None and peer_id != self.config.target_peer:
             if not self._is_exit_node_peer(peer_id):
                 return
             existing = self._secondary_assignments.get(peer_id)
-            if control.command == "TPAP-REPLY-IPV4":
+            if ip_proto == "ipv4":
                 v4 = parse_tpap_reply_ipv4(control)
                 if existing is not None:
                     await self._apply_secondary_address_assignment(peer_id, merge_tpap_ipv4(existing, v4))
@@ -284,7 +290,7 @@ class Client(Server):
                         await self._apply_secondary_address_assignment(
                             peer_id, combine_tpap_assignments(v4, slot[1])  # type: ignore[arg-type]
                         )
-            elif control.command == "TPAP-REPLY-IPV6":
+            elif ip_proto == "ipv6":
                 v6 = parse_tpap_reply_ipv6(control)
                 if existing is not None:
                     await self._apply_secondary_address_assignment(peer_id, merge_tpap_ipv6(existing, v6))
@@ -300,9 +306,9 @@ class Client(Server):
         cur = self._current_assignment
         if cur is None:
             return
-        if control.command == "TPAP-REPLY-IPV4":
+        if ip_proto == "ipv4":
             updated = merge_tpap_ipv4(cur, parse_tpap_reply_ipv4(control))
-        elif control.command == "TPAP-REPLY-IPV6":
+        elif ip_proto == "ipv6":
             updated = merge_tpap_ipv6(cur, parse_tpap_reply_ipv6(control))
         else:
             return

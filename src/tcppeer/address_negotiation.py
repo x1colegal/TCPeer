@@ -109,12 +109,13 @@ def encode_tpap_get_ipv4(
 ) -> bytes:
     fields: dict[str, str] = {
         "Protocol": TPAP_PROTOCOL_VERSION,
+        "IP-Protocol": "IPv4",
         "Peer-ID": peer_id,
         "Mode": mode,
     }
     if current_ipv4:
         fields["Current-IPv4"] = current_ipv4
-    return ControlMessage("TPAP-GET-IPV4", fields).encode()
+    return ControlMessage("TPAP-GET", fields).encode()
 
 
 def encode_tpap_get_ipv6(
@@ -125,12 +126,13 @@ def encode_tpap_get_ipv6(
 ) -> bytes:
     fields: dict[str, str] = {
         "Protocol": TPAP_PROTOCOL_VERSION,
+        "IP-Protocol": "IPv6",
         "Peer-ID": peer_id,
         "Mode": mode,
     }
     if current_ipv6:
         fields["Current-IPv6"] = current_ipv6
-    return ControlMessage("TPAP-GET-IPV6", fields).encode()
+    return ControlMessage("TPAP-GET", fields).encode()
 
 
 def encode_addr_req(peer_id: str) -> bytes:
@@ -155,9 +157,10 @@ def encode_tpap_reply_ipv4(
     reason: str = "initial",
 ) -> bytes:
     return ControlMessage(
-        "TPAP-REPLY-IPV4",
+        "TPAP-REPLY",
         {
             "Protocol": TPAP_PROTOCOL_VERSION,
+            "IP-Protocol": "IPv4",
             "Reason": reason,
             "IPv4": f"{assignment.ipv4}/{assignment.ipv4_prefix}",
             "IPv4-Gateway": str(assignment.ipv4_gateway),
@@ -173,9 +176,10 @@ def encode_tpap_reply_ipv6(
     reason: str = "initial",
 ) -> bytes:
     return ControlMessage(
-        "TPAP-REPLY-IPV6",
+        "TPAP-REPLY",
         {
             "Protocol": TPAP_PROTOCOL_VERSION,
+            "IP-Protocol": "IPv6",
             "Reason": reason,
             "IPv6": f"{assignment.ipv6}/{assignment.ipv6_prefix}",
             "IPv6-Gateway": str(assignment.ipv6_gateway),
@@ -206,8 +210,8 @@ def _parse_csv_ips(raw: str | None, version: int) -> tuple[str, ...]:
 
 
 def parse_tpap_reply_ipv4(message: ControlMessage) -> Ipv4AddressAssignment:
-    if message.command != "TPAP-REPLY-IPV4":
-        raise ProtocolError(f"Expected TPAP-REPLY-IPV4, got {message.command}")
+    if message.command != "TPAP-REPLY" or (message.get("IP-Protocol") or "").strip().lower() != "ipv4":
+        raise ProtocolError(f"Expected TPAP-REPLY IPv4, got {message.command} ({message.get('IP-Protocol')})")
     try:
         ipv4_iface = ipaddress.IPv4Interface(message.get("IPv4") or "")
         ipv4_gateway = ipaddress.IPv4Address(message.get("IPv4-Gateway") or "")
@@ -225,8 +229,8 @@ def parse_tpap_reply_ipv4(message: ControlMessage) -> Ipv4AddressAssignment:
 
 
 def parse_tpap_reply_ipv6(message: ControlMessage) -> Ipv6AddressAssignment:
-    if message.command != "TPAP-REPLY-IPV6":
-        raise ProtocolError(f"Expected TPAP-REPLY-IPV6, got {message.command}")
+    if message.command != "TPAP-REPLY" or (message.get("IP-Protocol") or "").strip().lower() != "ipv6":
+        raise ProtocolError(f"Expected TPAP-REPLY IPv6, got {message.command} ({message.get('IP-Protocol')})")
     try:
         ipv6_iface = ipaddress.IPv6Interface(message.get("IPv6") or "")
         ipv6_gateway = ipaddress.IPv6Address(message.get("IPv6-Gateway") or "")

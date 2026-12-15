@@ -2,6 +2,11 @@
 
 All notable changes to TCPeer are documented in this file.
 
+## [1.0-beta.133] - 2026-12-15
+
+### Changed
+- Unify `TPAP-GET-IPV4`/`TPAP-GET-IPV6` into `TPAP-GET` and `TPAP-REPLY-IPV4`/`TPAP-REPLY-IPV6` into `TPAP-REPLY` with `IP-Protocol: IPv4` or `IP-Protocol: IPv6` across Python and Android.
+
 ## [1.0-beta.132] - 2026-12-15
 
 ### Changed
