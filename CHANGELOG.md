@@ -10,6 +10,11 @@ All notable changes to TCPeer are documented in this file.
 - Initialize `_preferred_port_offsets` in `Client.__init__` (`client.py`).
 - Close coordinator and server control/mapping sockets with `SO_LINGER(1, 0)` + `transport.abort()` (`coordinator.py`, `server.py`) so restarting `tcppeer-server` on the same host does not leave `LAST-ACK` sockets blocking reconnects.
 
+## [1.0-beta.136] - 2026-12-15
+
+### Changed
+- Omit `Peer-ID` header from `TPCP/2 BYE!` and `TPCP/2 BYE-ACK` frames.
+
 ## [1.0-beta.135] - 2026-12-15
 
 ### Added

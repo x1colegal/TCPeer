@@ -174,7 +174,7 @@ TPCP/2 PING\r\n
 
 The receiver answers with a top-level `TPCP/2 PONG` message. This traffic keeps stateful NAT mappings active and makes a dead direct path observable even when no tunneled packets are being exchanged. TPP uses the same top-level TPCP syntax with the distinct `TPP-PING` and `TPP-PONG` commands. Detection is unambiguous from the first byte: high nibble `4` means IPv4, high nibble `6` means IPv6, and ASCII `T` begins TPCP. No DATA framing is used.
 
-For graceful connection teardown across Coordinator, Exit Node Direct, and Mesh links, the closing peer sends `TPCP/2 BYE!` (`Peer-ID: <peer_id>`) and waits up to 15 seconds (keeping Android's foreground service alive in the background during disconnect if needed) for `TPCP/2 BYE-ACK` (`Peer-ID: <peer_id>`). Upon receiving `BYE!`, the peer immediately replies with `TPCP/2 BYE-ACK` and terminates the TCP socket with `TCP RST` (`SO_LINGER(1, 0)`). After receiving `BYE-ACK` (or after the 15-second timeout), the initiator also terminates the socket with `TCP RST`. `RST` / early-close events are only treated as errors when the `BYE!` handshake did not occur.
+For graceful connection teardown across Coordinator, Exit Node Direct, and Mesh links, the closing peer sends `TPCP/2 BYE!` and waits up to 15 seconds (keeping Android's foreground service alive in the background during disconnect if needed) for `TPCP/2 BYE-ACK`. Upon receiving `BYE!`, the peer immediately replies with `TPCP/2 BYE-ACK` and terminates the TCP socket with `TCP RST` (`SO_LINGER(1, 0)`). After receiving `BYE-ACK` (or after the 15-second timeout), the initiator also terminates the socket with `TCP RST`. `RST` / early-close events are only treated as errors when the `BYE!` handshake did not occur.
 
 ---
 

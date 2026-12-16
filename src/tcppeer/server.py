@@ -934,7 +934,7 @@ class Server:
                 LOG.warning("Coordinator error: %s", message.get("Reason", "unspecified error"))
             elif message.command == "BYE!":
                 try:
-                    writer.write(ControlMessage("BYE-ACK", {"Peer-ID": self.config.peer_id}).encode())
+                    writer.write(ControlMessage("BYE-ACK", {}).encode())
                     await writer.drain()
                 except ConnectionError:
                     pass
@@ -1267,6 +1267,22 @@ class Server:
                     await writer.drain()
                 elif message.command == "PONG":
                     last_pong = time.monotonic()
+                elif message.command == "BYE!":
+                    self._endpoint_mapping_writers.pop((family, local_port), None)
+                    try:
+                        writer.write(ControlMessage("BYE-ACK", {}).encode())
+                        await writer.drain()
+                    except (ConnectionError, OSError):
+                        pass
+                    _close_with_reset(writer)
+                    return
+                elif message.command == "BYE-ACK":
+                    self._endpoint_mapping_writers.pop((family, local_port), None)
+                    ev = getattr(self, "_mapping_bye_ack_events", {}).pop(writer, None)
+                    if ev is not None:
+                        ev.set()
+                    _close_with_reset(writer)
+                    return
 
         async def ping_loop() -> None:
             while not writer.is_closing():
@@ -1302,6 +1318,12 @@ class Server:
             await asyncio.gather(read_task, ping_task, return_exceptions=True)
             raise
         except (ConnectionError, OSError, TimeoutError, ProtocolError, asyncio.IncompleteReadError) as exc:
+            ev = getattr(self, "_mapping_bye_ack_events", {}).pop(writer, None)
+            if ev is not None:
+                ev.set()
+            if getattr(self, "_stopping", False):
+                self._endpoint_mapping_writers.pop((family, local_port), None)
+                return
             if self._endpoint_mapping_writers.get((family, local_port)) == (reader, writer):
                 LOG.warning(
                     "%s endpoint mapping lost (port=%s): %s; refreshing",
@@ -1836,7 +1858,7 @@ class Server:
             if control.command == "BYE!":
                 self._direct_bye_received.add(writer)
                 try:
-                    ack = ControlMessage("BYE-ACK", {"Peer-ID": self.config.peer_id}).encode()
+                    ack = ControlMessage("BYE-ACK", {}).encode()
                     writer.write(ack)
                     await writer.drain()
                     self._add_bytes(peer_id, "tx_bytes", len(ack))
@@ -2776,7 +2798,7 @@ class Server:
     async def _graceful_bye_all(self, timeout: float = 15.0) -> None:
         self._stopping = True
         waits: list[asyncio.Future | asyncio.Task] = []
-        bye_payload = ControlMessage("BYE!", {"Peer-ID": self.config.peer_id}).encode()
+        bye_payload = ControlMessage("BYE!", {}).encode()
 
         for peer_id, writer in list(self.direct_writers.items()):
             if writer is None or getattr(writer, "is_closing", lambda: False)():
@@ -2801,6 +2823,23 @@ class Server:
             except (ConnectionError, OSError):
                 self._coord_bye_ack_event = None
 
+        mapping_events = getattr(self, "_mapping_bye_ack_events", None)
+        if mapping_events is None:
+            mapping_events = {}
+            self._mapping_bye_ack_events = mapping_events
+        mapping_writers = [w for _, w in list(getattr(self, "_endpoint_mapping_writers", {}).values())]
+        for writer in mapping_writers:
+            if writer is None or getattr(writer, "is_closing", lambda: False)():
+                continue
+            ev = asyncio.Event()
+            mapping_events[writer] = ev
+            try:
+                writer.write(bye_payload)
+                await writer.drain()
+                waits.append(asyncio.create_task(ev.wait()))
+            except (ConnectionError, OSError):
+                mapping_events.pop(writer, None)
+
         if waits:
             try:
                 await asyncio.wait_for(asyncio.gather(*waits, return_exceptions=True), timeout=timeout)
@@ -2814,6 +2853,8 @@ class Server:
             _close_with_reset(writer)
         if coord_writer is not None:
             _close_with_reset(coord_writer)
+        for writer in mapping_writers:
+            _close_with_reset(writer)
 
     async def _config_reload_loop(self) -> None:
         while True:

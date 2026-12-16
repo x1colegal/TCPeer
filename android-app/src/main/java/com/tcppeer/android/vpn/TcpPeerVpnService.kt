@@ -961,6 +961,21 @@ class TcpPeerVpnService : VpnService() {
                                                             TcpPeerProtocol.writeControl(output, ControlMessage("PONG", msg.fields))
                                                         }
                                                         "PONG" -> lastPongMs.set(android.os.SystemClock.elapsedRealtime())
+                                                        "BYE!" -> {
+                                                            cleanByeSockets.add(socket)
+                                                            synchronized(socket) {
+                                                                TcpPeerProtocol.writeControl(output, ControlMessage("BYE-ACK"))
+                                                                output.flush()
+                                                            }
+                                                            closeWithReset(socket)
+                                                            break
+                                                        }
+                                                        "BYE-ACK" -> {
+                                                            cleanByeSockets.add(socket)
+                                                            byeAckSignals.remove("mapping:${key.first}:${key.second}")?.complete(Unit)
+                                                            closeWithReset(socket)
+                                                            break
+                                                        }
                                                     }
                                                 }
                                             }
@@ -992,7 +1007,12 @@ class TcpPeerVpnService : VpnService() {
                                             throw java.io.EOFException("Endpoint mapping closed")
                                         }
                                     } catch (e: Throwable) {
+                                        byeAckSignals.remove("mapping:${key.first}:${key.second}")?.complete(Unit)
                                         if (e is CancellationException) throw e
+                                        if (disconnectRequested.get() || cleanByeSockets.contains(socket)) {
+                                            endpointMappingSockets.remove(key, socket)
+                                            return@launch
+                                        }
                                         if (endpointMappingSockets[key] === socket) {
                                             Log.w(TAG, "Endpoint mapping keepalive failed for ${familyLabel(key.first)} port=${key.second}: ${e.message}; refreshing")
                                             closeQuietly(socket)
@@ -1215,7 +1235,7 @@ class TcpPeerVpnService : VpnService() {
                                 cleanByeSockets.add(coordinator)
                                 writeCoordinatorControl(
                                     controlOutput,
-                                    ControlMessage("BYE-ACK", mapOf("Peer-ID" to config.peerId)),
+                                    ControlMessage("BYE-ACK"),
                                 )
                                 closeWithReset(coordinator)
                                 throw ProtocolException("Coordinator closed with BYE!")
@@ -3242,7 +3262,7 @@ class TcpPeerVpnService : VpnService() {
             if (output != null) {
                 runCatching {
                     synchronized(output) {
-                        TcpPeerProtocol.writeControl(output, ControlMessage("BYE-ACK", mapOf("Peer-ID" to myPeerId)))
+                        TcpPeerProtocol.writeControl(output, ControlMessage("BYE-ACK"))
                         output.flush()
                     }
                 }
@@ -3272,11 +3292,13 @@ class TcpPeerVpnService : VpnService() {
         val coordOut = activeCoordinatorOutput
         val dirSock = directSocket
         val meshCopy = meshSockets.toMap()
+        val mappingCopy = endpointMappingSockets.toMap()
         val peerOuts = activePeerOutputs.toMap()
         val myPeerId = config?.peerId.orEmpty()
         val hasActiveSockets = (coordSock != null && !coordSock.isClosed) ||
             (dirSock != null && !dirSock.isClosed) ||
-            meshCopy.values.any { !it.isClosed }
+            meshCopy.values.any { !it.isClosed } ||
+            mappingCopy.values.any { !it.isClosed }
 
         TcpPeerRuntime.replace(VpnRuntimeState())
         TcpPeerRuntime.setServiceActive(false)
@@ -3305,7 +3327,7 @@ class TcpPeerVpnService : VpnService() {
                     targets.add(directPeerId to dirSock)
                     runCatching {
                         synchronized(out) {
-                            TcpPeerProtocol.writeControl(out, ControlMessage("BYE!", mapOf("Peer-ID" to myPeerId)))
+                            TcpPeerProtocol.writeControl(out, ControlMessage("BYE!"))
                             out.flush()
                         }
                     }.onFailure { ack.complete(Unit) }
@@ -3321,7 +3343,7 @@ class TcpPeerVpnService : VpnService() {
                         targets.add(peerId to sock)
                         runCatching {
                             synchronized(out) {
-                                TcpPeerProtocol.writeControl(out, ControlMessage("BYE!", mapOf("Peer-ID" to myPeerId)))
+                                TcpPeerProtocol.writeControl(out, ControlMessage("BYE!"))
                                 out.flush()
                             }
                         }.onFailure { ack.complete(Unit) }
@@ -3334,8 +3356,24 @@ class TcpPeerVpnService : VpnService() {
                 cleanByeSockets.add(coordSock)
                 targets.add("coordinator" to coordSock)
                 runCatching {
-                    writeCoordinatorControl(coordOut, ControlMessage("BYE!", mapOf("Peer-ID" to myPeerId)))
+                    writeCoordinatorControl(coordOut, ControlMessage("BYE!"))
                 }.onFailure { ack.complete(Unit) }
+            }
+            mappingCopy.forEach { (key, sock) ->
+                if (!sock.isClosed) {
+                    val mapKey = "mapping:${key.first}:${key.second}"
+                    val ack = CompletableDeferred<Unit>()
+                    byeAckSignals[mapKey] = ack
+                    cleanByeSockets.add(sock)
+                    targets.add(mapKey to sock)
+                    runCatching {
+                        synchronized(sock) {
+                            val out = sock.getOutputStream()
+                            TcpPeerProtocol.writeControl(out, ControlMessage("BYE!"))
+                            out.flush()
+                        }
+                    }.onFailure { ack.complete(Unit) }
+                }
             }
             Log.i(TAG, "Waiting BYE-ACK for targets=${targets.map { it.first }}")
             val completedAll = withTimeoutOrNull(BYE_ACK_TIMEOUT_MS) {

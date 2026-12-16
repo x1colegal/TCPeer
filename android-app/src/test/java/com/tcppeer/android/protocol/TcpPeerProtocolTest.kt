@@ -210,22 +210,22 @@ class TcpPeerProtocolTest {
     @Test
     fun byeAndByeAckAreAcceptedInDataPlane() {
         val stream = java.io.ByteArrayOutputStream()
-        TcpPeerProtocol.writeControl(stream, ControlMessage("BYE!", mapOf("Peer-ID" to "s24")))
-        TcpPeerProtocol.writeControl(stream, ControlMessage("BYE-ACK", mapOf("Peer-ID" to "exit-1")))
+        TcpPeerProtocol.writeControl(stream, ControlMessage("BYE!"))
+        TcpPeerProtocol.writeControl(stream, ControlMessage("BYE-ACK"))
         val pkt = ByteArray(20).apply {
             this[0] = 0x45.toByte()
             this[3] = 20
         }
         stream.write(pkt)
 
-        val seen = mutableListOf<Pair<String, String?>>()
+        val seen = mutableListOf<String>()
         val buf = ByteArray(65_535)
         val len = TcpPeerProtocol.readDataInto(
             java.io.ByteArrayInputStream(stream.toByteArray()),
             buf,
-            addrControl = { seen.add(it.command to it.field("Peer-ID")) },
+            addrControl = { seen.add(it.command) },
         )
         assertEquals(20, len)
-        assertEquals(listOf("BYE!" to "s24", "BYE-ACK" to "exit-1"), seen)
+        assertEquals(listOf("BYE!", "BYE-ACK"), seen)
     }
 }

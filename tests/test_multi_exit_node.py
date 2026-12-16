@@ -636,8 +636,8 @@ class Dhcpv6PdAndUnassignedDropTests(unittest.TestCase):
         async def run_test() -> None:
             # 1. read_data dispatches BYE! and BYE-ACK to bye_control
             reader = asyncio.StreamReader()
-            reader.feed_data(ControlMessage("BYE!", {"Peer-ID": "s24"}).encode())
-            reader.feed_data(ControlMessage("BYE-ACK", {"Peer-ID": "exit-1"}).encode())
+            reader.feed_data(ControlMessage("BYE!", {}).encode())
+            reader.feed_data(ControlMessage("BYE-ACK", {}).encode())
             reader.feed_eof()
             writer = MagicMock()
             seen = []
@@ -645,11 +645,11 @@ class Dhcpv6PdAndUnassignedDropTests(unittest.TestCase):
                 await read_data(
                     reader,
                     writer,
-                    bye_control=lambda msg: seen.append((msg.command, msg.fields.get("Peer-ID"))),
+                    bye_control=lambda msg: seen.append(msg.command),
                 )
             except ProtocolError:
                 pass
-            self.assertEqual(seen, [("BYE!", "s24"), ("BYE-ACK", "exit-1")])
+            self.assertEqual(seen, ["BYE!", "BYE-ACK"])
 
             # 2. Coordinator handle_message(BYE!) replies BYE-ACK and closes with RST
             coord = Coordinator(MagicMock())
@@ -665,12 +665,12 @@ class Dhcpv6PdAndUnassignedDropTests(unittest.TestCase):
             with patch("tcppeer.coordinator._close_with_reset") as mock_rst:
                 await coord.handle_message(
                     session,
-                    ControlMessage("BYE!", {"Peer-ID": "s24"}),
+                    ControlMessage("BYE!", {}),
                 )
                 mock_rst.assert_called_with(coord_writer)
             written = coord_writer.write.call_args[0][0].decode("ascii")
             self.assertIn("TPCP/2 BYE-ACK\r\n", written)
-            self.assertIn("Peer-ID: coordinator\r\n", written)
+            self.assertNotIn("Peer-ID:", written)
 
             # 3. Server._graceful_bye_all sends BYE! and closes with RST
             srv = object.__new__(Server)
@@ -694,9 +694,10 @@ class Dhcpv6PdAndUnassignedDropTests(unittest.TestCase):
                 self.assertEqual(mock_srv_rst.call_count, 2)
             srv_written = srv_writer.write.call_args[0][0].decode("ascii")
             self.assertIn("TPCP/2 BYE!\r\n", srv_written)
-            self.assertIn("Peer-ID: exit-1\r\n", srv_written)
+            self.assertNotIn("Peer-ID:", srv_written)
             coord_srv_written = coord_srv_writer.write.call_args[0][0].decode("ascii")
             self.assertIn("TPCP/2 BYE!\r\n", coord_srv_written)
+            self.assertNotIn("Peer-ID:", coord_srv_written)
 
         asyncio.run(run_test())
 

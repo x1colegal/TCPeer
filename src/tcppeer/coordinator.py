@@ -192,6 +192,10 @@ class Coordinator:
                             await self.send(writer, "PONG", **message.fields)
                         elif message.command == "PONG":
                             last_pong = time.monotonic()
+                        elif message.command == "BYE!":
+                            await self.send(writer, "BYE-ACK")
+                            _close_with_reset(writer)
+                            return
 
                 await self._run_with_control_liveness(writer, lambda: last_pong, read_endpoint_query(), "endpoint-query")
                 return
@@ -473,7 +477,7 @@ class Coordinator:
         elif message.command == "BYE!":
             LOG.info("Peer %s (%s) sent BYE!; sending BYE-ACK and closing with RST", peer.peer_id, peer.network)
             try:
-                await self.send(peer.writer, "BYE-ACK", **{"Peer-ID": "coordinator"})
+                await self.send(peer.writer, "BYE-ACK")
             except ConnectionError:
                 pass
             _close_with_reset(peer.writer)
