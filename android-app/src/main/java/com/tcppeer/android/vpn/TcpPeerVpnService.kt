@@ -1779,18 +1779,6 @@ class TcpPeerVpnService : VpnService() {
                     }
                 }
             }
-            com.tcppeer.android.protocol.decrementTtlOrHopLimit(packet, length)?.let { forwarded ->
-                activePeerOutputs.forEach { (otherId, otherOut) ->
-                    if (otherId != peerId) {
-                        runCatching {
-                            synchronized(otherOut) {
-                                TcpPeerProtocol.writeData(otherOut, forwarded, 0, forwarded.size)
-                                otherOut.flush()
-                            }
-                        }
-                    }
-                }
-            }
             return 0
         }
         if (isHostIsolated(packet, length, overlayIpv6)) return 0

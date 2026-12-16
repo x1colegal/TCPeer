@@ -377,7 +377,7 @@ class PdMulticastTests(unittest.TestCase):
         self.assertEqual(fwd4[8], 63)
         self.assertEqual(internet_checksum(fwd4[:20]), 0)
 
-    def test_server_delivers_locally_and_forwards_to_other_peers_once(self) -> None:
+    def test_server_delivers_locally_and_never_propagates_to_other_peers(self) -> None:
         server = object.__new__(Server)
         server._active_server_ipv4 = ipaddress.IPv4Address("10.50.0.1")
         server._active_server_ipv6 = ipaddress.IPv6Address("2001:f00d:beef:7f00::1")
@@ -401,8 +401,7 @@ class PdMulticastTests(unittest.TestCase):
 
         self.assertEqual(len(tun_writes), 1)
         self.assertEqual(ipaddress.IPv6Address(tun_writes[0][0][24:40]), server._active_server_ipv6)
-        self.assertEqual([pid for pid, _ in queued], ["peer-b"])
-        self.assertEqual(queued[0][1][7], 63)
+        self.assertEqual(queued, [])
 
 
 class CoordinatorPoolRandomizationTests(unittest.TestCase):

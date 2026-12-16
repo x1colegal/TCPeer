@@ -4,7 +4,10 @@ All notable changes to TCPeer are documented in this file.
 
 ## [Unreleased]
 
+## [1.0-beta.137] - 2026-12-16
+
 ### Fixed
+- Send All Peers packets strictly over direct TCP peer connections without propagating them across other peers or through the exit node (`server.py`, `TcpPeerVpnService.kt`).
 - Remove post-`accept()` `SO_SNDBUF`/`SO_RCVBUF` locks in `_accept_direct` (`server.py`) so Linux `tcp_moderate_rcvbuf` auto-tunes receive windows instead of capping at 64 KB (`rwnd_limited`), and pass `limit=DIRECT_STREAM_BUFFER_LIMIT` on rotated direct listeners.
 - Treat active `last_data_plane_rx` traffic as alive during the 4x `IS-TCP-ALIVE?` startup probes (`server.py`) so busy bulk streams are not closed as stale.
 - Initialize `_preferred_port_offsets` in `Client.__init__` (`client.py`).

@@ -2363,11 +2363,6 @@ class Server:
             local_ip6 = self._local_ipv6_for_prefix(packet[24:32])
             if local_ip6 is not None:
                 await local_deliver(rewrite_ipv6_destination(packet, local_ip6))
-        forwarded = decrement_ttl_or_hop_limit(packet)
-        if forwarded is not None:
-            for other_id, other_writer in list(self.direct_writers.items()):
-                if other_id != peer_id:
-                    self._queue_peer_data(other_id, other_writer, forwarded)
         return True
 
     async def _tun_loop(self) -> None:
