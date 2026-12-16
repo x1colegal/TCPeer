@@ -174,7 +174,7 @@ TPCP/2 PING\r\n
 
 The receiver answers with a top-level `TPCP/2 PONG` message. This traffic keeps stateful NAT mappings active and makes a dead direct path observable even when no tunneled packets are being exchanged. TPP uses the same top-level TPCP syntax with the distinct `TPP-PING` and `TPP-PONG` commands. Detection is unambiguous from the first byte: high nibble `4` means IPv4, high nibble `6` means IPv6, and ASCII `T` begins TPCP. No DATA framing is used.
 
-For graceful connection teardown across Coordinator, Exit Node Direct, and Mesh links, the closing peer sends `TPCP/2 BYE!` and waits up to 15 seconds (keeping Android's foreground service alive in the background during disconnect if needed) for `TPCP/2 BYE-ACK`. Upon receiving `BYE!`, the peer immediately replies with `TPCP/2 BYE-ACK` and terminates the TCP socket with `TCP RST` (`SO_LINGER(1, 0)`). After receiving `BYE-ACK` (or after the 15-second timeout), the initiator also terminates the socket with `TCP RST`. `RST` / early-close events are only treated as errors when the `BYE!` handshake did not occur.
+For graceful connection teardown across Coordinator, Endpoint-Mapping (`ENDPOINT-QUERY`), Exit Node Direct, and Mesh links, the closing peer sends `TPCP/2 BYE!` and waits up to 15 seconds (keeping Android's foreground service alive in the background during disconnect if needed) for `TPCP/2 BYE-ACK`. Upon receiving `BYE!`, the peer immediately replies with `TPCP/2 BYE-ACK` and terminates the TCP socket with `TCP RST` (`SO_LINGER(1, 0)`). After receiving `BYE-ACK` (or after the 15-second timeout), the initiator also terminates the socket with `TCP RST`. `RST` / early-close events are only treated as errors when the `BYE!` handshake did not occur.
 
 ---
 
@@ -1466,7 +1466,7 @@ Typical direct port pool (`direct_port` through `direct_port + 7`):
 7444-7451/TCP
 ```
 
-For `Simultaneous-Open` across stateful NAT/CGNATs (including `RST`-sending CGNATs and NAPT66), peers pre-open `ENDPOINT-QUERY` keepalive mappings across the 8-port pool for the available address families (a TCP4 coordinator session skips IPv6 endpoint queries), run unified `PING`/`PONG` liveness (`15s` periodic `PING`, `45s` without `PONG`, `10s` final probe) on both Coordinator (`AUTH` and `ENDPOINT-QUERY`) and data-plane streams, calibrate clock offset via `PING`/`PONG` (`T1`/`T2`/`T3`/`T4` min-RTT), and compensate new-flow `IPv4-Connect-Ms` delay via synchronized `Start-Ms` / `Local-Port` coordination.
+For `Simultaneous-Open` across stateful NAT/CGNATs (including `RST`-sending CGNATs and NAPT66), peers pre-open `ENDPOINT-QUERY` keepalive mappings across the 8-port pool for the available address families (a TCP4 coordinator session skips IPv6 endpoint queries), run unified `PING`/`PONG` liveness (`15s` periodic `PING`, `45s` without `PONG`, `10s` final probe) and graceful `BYE!` -> `BYE-ACK` -> `TCP RST` teardown on both Coordinator (`AUTH` and `ENDPOINT-QUERY`) and data-plane streams, calibrate clock offset via `PING`/`PONG` (`T1`/`T2`/`T3`/`T4` min-RTT), and compensate new-flow `IPv4-Connect-Ms` delay via synchronized `Start-Ms` / `Local-Port` coordination.
 
 ## Linux client
 
