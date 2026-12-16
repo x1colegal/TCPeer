@@ -724,7 +724,7 @@ UDP and ICMP/ICMPv6 packets addressed to:
 - **IPv6**: `<PD>::616c:6c70:6565:7273` (`"allpeers"` encoded in ASCII)
 - **IPv4**: `<ipv4_subnet>.broadcast_address` (for example `10.50.0.255` on `/24` or `172.16.255.255` on `/16`)
 
-are fanned out in-band to all connected peers. Intermediate nodes deduplicate packets, decrement `TTL` / `Hop Limit` by 1, forward to other connected peers, and rewrite the destination address to their own local overlay IPv4/IPv6 so kernels and applications reply directly in unicast.
+are fanned out in-band strictly over direct peer TCP connections. Receiving peers deduplicate packets, deliver them locally by rewriting the destination address to their own local overlay IPv4/IPv6 so kernels and applications reply directly in unicast, and never propagate or forward them across other peers or through an Exit Node.
 
 ---
 
