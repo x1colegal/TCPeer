@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import hashlib
 import ipaddress
 import logging
+import signal
 import socket
 import subprocess
 import sys
@@ -209,11 +211,30 @@ class Client(Server):
                 asyncio.create_task(self._endpoint_mapping_loop(), name="endpoint-mapping"),
                 asyncio.create_task(self._config_reload_loop(), name="config-reload"),
             })
-            done, pending = await asyncio.wait(self._tasks, return_when=asyncio.FIRST_EXCEPTION)
-            for task in pending:
-                task.cancel()
-            for task in done:
-                task.result()
+            loop = asyncio.get_running_loop()
+            stop_event = asyncio.Event()
+
+            def _on_sigterm() -> None:
+                stop_event.set()
+
+            with contextlib.suppress(NotImplementedError):
+                loop.add_signal_handler(signal.SIGTERM, _on_sigterm)
+            stop_task = asyncio.create_task(stop_event.wait(), name="sigterm-waiter")
+            try:
+                done, pending = await asyncio.wait(
+                    [*self._tasks, stop_task],
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if stop_task not in done:
+                    for task in pending:
+                        task.cancel()
+                    for task in done:
+                        task.result()
+            finally:
+                with contextlib.suppress(NotImplementedError):
+                    loop.remove_signal_handler(signal.SIGTERM)
+                if not stop_task.done():
+                    stop_task.cancel()
         finally:
             await self._graceful_bye_all(timeout=15.0)
             for task in self._tasks:

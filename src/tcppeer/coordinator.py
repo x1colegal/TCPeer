@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 from dataclasses import asdict, dataclass, field
 import logging
 import ipaddress
 from pathlib import Path
+import signal
 import socket
 import secrets
 import struct
@@ -119,6 +121,9 @@ class Coordinator:
         self._deferred_punch_tasks: dict[
             tuple[str, str, str], asyncio.Task[None]
         ] = {}
+        self._client_writers: set[asyncio.StreamWriter] = set()
+        self._bye_ack_events: dict[asyncio.StreamWriter, asyncio.Event] = {}
+        self._stopping = False
 
     async def start(self) -> None:
         await self._start_admin_listener()
@@ -139,7 +144,64 @@ class Coordinator:
 
     async def serve_forever(self) -> None:
         await self.start()
-        await asyncio.gather(*(server.serve_forever() for server in self.servers))
+        loop = asyncio.get_running_loop()
+        stop_event = asyncio.Event()
+
+        def _on_sigterm() -> None:
+            stop_event.set()
+
+        with contextlib.suppress(NotImplementedError):
+            loop.add_signal_handler(signal.SIGTERM, _on_sigterm)
+        server_tasks = [asyncio.create_task(server.serve_forever()) for server in self.servers]
+        stop_task = asyncio.create_task(stop_event.wait())
+        try:
+            done, pending = await asyncio.wait(
+                [*server_tasks, stop_task],
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if stop_task not in done:
+                for task in pending:
+                    task.cancel()
+                for task in done:
+                    task.result()
+        finally:
+            with contextlib.suppress(NotImplementedError):
+                loop.remove_signal_handler(signal.SIGTERM)
+            if not stop_task.done():
+                stop_task.cancel()
+            await self._graceful_bye_all(timeout=15.0)
+            for task in server_tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*server_tasks, return_exceptions=True)
+            await self.close()
+
+    async def _graceful_bye_all(self, timeout: float = 15.0) -> None:
+        self._stopping = True
+        waits: list[asyncio.Task[bool]] = []
+        bye_payload = ControlMessage("BYE!", {}).encode()
+        writers = list(self._client_writers)
+        for writer in writers:
+            if writer is None or getattr(writer, "is_closing", lambda: False)():
+                continue
+            ev = asyncio.Event()
+            self._bye_ack_events[writer] = ev
+            try:
+                writer.write(bye_payload)
+                await writer.drain()
+                waits.append(asyncio.create_task(ev.wait()))
+            except (ConnectionError, OSError):
+                self._bye_ack_events.pop(writer, None)
+        if waits:
+            try:
+                await asyncio.wait_for(asyncio.gather(*waits, return_exceptions=True), timeout=timeout)
+            except asyncio.TimeoutError:
+                pass
+            for task in waits:
+                if not task.done():
+                    task.cancel()
+        for writer in writers:
+            _close_with_reset(writer)
 
     async def close(self) -> None:
         if self.admin_server is not None:
@@ -178,6 +240,7 @@ class Coordinator:
                 observed_address = str(parsed_observed.ipv4_mapped)
         except ValueError:
             pass
+        self._client_writers.add(writer)
         try:
             auth = await read_control(reader, self.config.max_message_size)
             if auth.command == "ENDPOINT-QUERY":
@@ -195,6 +258,11 @@ class Coordinator:
                         elif message.command == "BYE!":
                             await self.send(writer, "BYE-ACK")
                             _close_with_reset(writer)
+                            return
+                        elif message.command == "BYE-ACK":
+                            ev = self._bye_ack_events.pop(writer, None)
+                            if ev is not None:
+                                ev.set()
                             return
 
                 await self._run_with_control_liveness(writer, lambda: last_pong, read_endpoint_query(), "endpoint-query")
@@ -254,6 +322,8 @@ class Coordinator:
         except ConnectionError:
             pass
         finally:
+            self._client_writers.discard(writer)
+            self._bye_ack_events.pop(writer, None)
             if peer is not None and self.peers.get((peer.network, peer.peer_id)) is peer:
                 del self.peers[(peer.network, peer.peer_id)]
                 self._punch_busy_until.pop((peer.network, peer.peer_id), None)
@@ -481,6 +551,10 @@ class Coordinator:
             except ConnectionError:
                 pass
             _close_with_reset(peer.writer)
+        elif message.command == "BYE-ACK":
+            ev = self._bye_ack_events.pop(peer.writer, None)
+            if ev is not None:
+                ev.set()
         elif message.command == "DISCONNECT":
             _close_with_reset(peer.writer)
         else:

@@ -4,6 +4,9 @@ All notable changes to TCPeer are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- Handle `SIGTERM` in `server.py`, `client.py`, and `coordinator.py` and implement `BYE!` -> `BYE-ACK` -> `TCP RST` graceful teardown in `Coordinator` so `systemctl restart` cleanly tears down control and peer connections.
+
 ## [1.0-beta.137] - 2026-12-16
 
 ### Fixed

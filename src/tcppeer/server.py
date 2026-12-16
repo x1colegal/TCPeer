@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from collections import deque
+import contextlib
 import errno
 import fcntl
 import ipaddress
@@ -12,6 +13,7 @@ import logging
 import os
 from pathlib import Path
 import secrets
+import signal
 import socket
 import struct
 import sys
@@ -416,11 +418,30 @@ class Server:
                 asyncio.create_task(self._config_reload_loop(), name="config-reload"),
                 asyncio.create_task(self._exit_node_address_refresh_loop(), name="exit-node-addr-refresh"),
             }
-            done, pending = await asyncio.wait(self._tasks, return_when=asyncio.FIRST_EXCEPTION)
-            for task in pending:
-                task.cancel()
-            for task in done:
-                task.result()
+            loop = asyncio.get_running_loop()
+            stop_event = asyncio.Event()
+
+            def _on_sigterm() -> None:
+                stop_event.set()
+
+            with contextlib.suppress(NotImplementedError):
+                loop.add_signal_handler(signal.SIGTERM, _on_sigterm)
+            stop_task = asyncio.create_task(stop_event.wait(), name="sigterm-waiter")
+            try:
+                done, pending = await asyncio.wait(
+                    [*self._tasks, stop_task],
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if stop_task not in done:
+                    for task in pending:
+                        task.cancel()
+                    for task in done:
+                        task.result()
+            finally:
+                with contextlib.suppress(NotImplementedError):
+                    loop.remove_signal_handler(signal.SIGTERM)
+                if not stop_task.done():
+                    stop_task.cancel()
         finally:
             await self._graceful_bye_all(timeout=15.0)
             for task in self._tasks:

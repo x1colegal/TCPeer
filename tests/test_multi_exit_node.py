@@ -700,6 +700,33 @@ class Dhcpv6PdAndUnassignedDropTests(unittest.TestCase):
 
         asyncio.run(run_test())
 
+    def test_coordinator_graceful_bye_all_sends_bye_waits_for_ack_and_resets(self) -> None:
+        async def run_test() -> None:
+            coord = object.__new__(Coordinator)
+            coord._bye_ack_events = {}
+            coord._stopping = False
+            writer = MagicMock()
+            writer.is_closing = MagicMock(return_value=False)
+            writer.write = MagicMock()
+            writer.drain = AsyncMock()
+            coord._client_writers = {writer}
+
+            async def send_ack_soon() -> None:
+                await asyncio.sleep(0.01)
+                ev = coord._bye_ack_events.pop(writer, None)
+                if ev is not None:
+                    ev.set()
+
+            ack_task = asyncio.create_task(send_ack_soon())
+            with patch("tcppeer.coordinator._close_with_reset") as mock_rst:
+                await coord._graceful_bye_all(timeout=1.0)
+                mock_rst.assert_called_once_with(writer)
+            await ack_task
+            written = writer.write.call_args[0][0].decode("ascii")
+            self.assertIn("TPCP/2 BYE!\r\n", written)
+
+        asyncio.run(run_test())
+
 
 if __name__ == "__main__":
     unittest.main()
