@@ -71,6 +71,28 @@ class KnownPeer:
     last_seen: int = field(default_factory=lambda: int(time.time()))
 
 
+def _close_with_reset(writer: asyncio.StreamWriter | None) -> None:
+    if writer is None:
+        return
+    sock = writer.get_extra_info("socket")
+    if sock is not None:
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        except OSError:
+            pass
+    transport = getattr(writer, "transport", None)
+    if transport is not None:
+        try:
+            transport.abort()
+            return
+        except Exception:
+            pass
+    try:
+        writer.close()
+    except OSError:
+        pass
+
+
 class Coordinator:
     """Authenticate and synchronize peers without accepting VPN DATA."""
 
@@ -193,7 +215,7 @@ class Coordinator:
             old = self.peers.get(key)
             if old is not None:
                 await self.send(old.writer, "DISCONNECT", Reason="replaced by a new connection")
-                old.writer.close()
+                _close_with_reset(old.writer)
             peer = RegisteredPeer(network, peer_id, writer, observed_address, observed_port)
             self.peers[key] = peer
             known = self.known_peers.get(key) or KnownPeer(network=network, peer_id=peer_id)
@@ -238,7 +260,7 @@ class Coordinator:
                     known.last_seen = int(time.time())
                     self._persist(known)
                 LOG.info("Peer %s disconnected from network %s", peer.peer_id, peer.network)
-            writer.close()
+            _close_with_reset(writer)
             try:
                 await writer.wait_closed()
             except ConnectionError:
@@ -283,7 +305,7 @@ class Coordinator:
                 await asyncio.sleep(CONTROL_PONG_TIMEOUT_SECONDS)
                 if get_last_pong() <= before_probe:
                     LOG.warning("Peer %s PONG timeout after final probe; closing", label)
-                    writer.close()
+                    _close_with_reset(writer)
                     return
 
     async def _control_keepalive_loop(self, writer: asyncio.StreamWriter) -> None:
@@ -449,7 +471,7 @@ class Coordinator:
                     LOG.info("Punch succeeded for %s; released busy lease", peer.peer_id)
                 self._wake_deferred_punches(peer.network, peer.peer_id, target_id)
         elif message.command == "DISCONNECT":
-            peer.writer.close()
+            _close_with_reset(peer.writer)
         else:
             await self.send(peer.writer, "ERROR", Reason=f"unexpected command: {message.command}")
 
@@ -553,7 +575,7 @@ class Coordinator:
             except ConnectionError:
                 pass
             finally:
-                target.writer.close()
+                _close_with_reset(target.writer)
 
         self.known_peers.pop(key, None)
         deleted = self.store.delete(network, target_id)

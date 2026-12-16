@@ -237,6 +237,13 @@ def _close_with_reset(writer: asyncio.StreamWriter | None) -> None:
             )
         except OSError:
             pass
+    transport = getattr(writer, "transport", None)
+    if transport is not None:
+        try:
+            transport.abort()
+            return
+        except Exception:
+            pass
     try:
         writer.close()
     except OSError:
@@ -523,8 +530,6 @@ class Server:
         try:
             direct_socket = writer.get_extra_info("socket")
             direct_socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 0)
-            direct_socket.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
-            direct_socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
             LOG.info(
                 "direct-accept start ts=%.6f attempt=%s initiated=no fd=%s local=%s remote=%s",
                 time.time(),
@@ -592,7 +597,7 @@ class Server:
                 writer = self._coordinator_writer
                 self._coordinator_writer = None
                 if writer is not None:
-                    writer.close()
+                    _close_with_reset(writer)
                     await asyncio.gather(writer.wait_closed(), return_exceptions=True)
                 await self._close_endpoint_mapping_writers()
             await asyncio.sleep(1)
@@ -1409,6 +1414,7 @@ class Server:
             listener = await asyncio.start_server(
                 self._accept_direct, bind_addr, new_port,
                 family=family, reuse_port=True,
+                limit=DIRECT_STREAM_BUFFER_LIMIT,
             )
             self._family_listeners[family] = listener
             self._listeners.append(listener)
@@ -1827,7 +1833,7 @@ class Server:
                     _close_with_reset(writer)
                     return
                 await asyncio.sleep(2)
-                if last_data_plane_pong < probe_sent_at:
+                if max(last_data_plane_pong, last_data_plane_rx) < probe_sent_at:
                     LOG.warning(
                         "data-plane IS-TCP-ALIVE? timeout on probe %d/4 peer_id=%s; closing stale/CGNAT-reset socket",
                         attempt,

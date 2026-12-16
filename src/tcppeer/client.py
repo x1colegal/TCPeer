@@ -74,6 +74,10 @@ class Client(Server):
             socket.AF_INET: config.direct_port,
             socket.AF_INET6: config.direct_port,
         }
+        self._preferred_port_offsets: dict[socket.AddressFamily, int] = {
+            socket.AF_INET: 0,
+            socket.AF_INET6: 0,
+        }
         self._family_listeners: dict[socket.AddressFamily, asyncio.AbstractServer] = {}
         self._port_rotate_lock = asyncio.Lock()
         self._last_port_rotate_at: dict[socket.AddressFamily, float] = {}
