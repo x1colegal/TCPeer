@@ -297,6 +297,10 @@ class Server:
         self._config_path: Path | None = None
         self._secondary_pending_v4: Ipv4AddressAssignment | None = None
         self._secondary_pending_v6: Ipv6AddressAssignment | None = None
+        self._direct_bye_ack_events: dict[object, asyncio.Event] = {}
+        self._direct_bye_received: set[object] = set()
+        self._coord_bye_ack_event: asyncio.Event | None = None
+        self._stopping = False
         self.tun = TunDevice(config.tun_name, config.mtu)
         self.direct_writers: dict[str, object] = {}
         self._overlay_peer_index: dict[bytes, str] = {}
@@ -418,6 +422,7 @@ class Server:
             for task in done:
                 task.result()
         finally:
+            await self._graceful_bye_all(timeout=15.0)
             for task in self._tasks:
                 task.cancel()
             for listener in self._listeners:
@@ -927,6 +932,18 @@ class Server:
                 device_list_in_progress = False
             elif message.command == "ERROR":
                 LOG.warning("Coordinator error: %s", message.get("Reason", "unspecified error"))
+            elif message.command == "BYE!":
+                try:
+                    writer.write(ControlMessage("BYE-ACK", {"Peer-ID": self.config.peer_id}).encode())
+                    await writer.drain()
+                except ConnectionError:
+                    pass
+                _close_with_reset(writer)
+                raise ConnectionError("coordinator sent BYE!")
+            elif message.command == "BYE-ACK":
+                ev = getattr(self, "_coord_bye_ack_event", None)
+                if ev is not None:
+                    ev.set()
             elif message.command in {"DISCONNECT", "AUTH-ERROR"}:
                 raise ConnectionError(message.get("Reason", "coordinator disconnected"))
 
@@ -1815,6 +1832,22 @@ class Server:
             )
             self._load_overlay_peer_index()
 
+        async def handle_bye_control(control: ControlMessage) -> None:
+            if control.command == "BYE!":
+                self._direct_bye_received.add(writer)
+                try:
+                    ack = ControlMessage("BYE-ACK", {"Peer-ID": self.config.peer_id}).encode()
+                    writer.write(ack)
+                    await writer.drain()
+                    self._add_bytes(peer_id, "tx_bytes", len(ack))
+                except (ConnectionError, OSError):
+                    pass
+                _close_with_reset(writer)
+            elif control.command == "BYE-ACK":
+                ev = self._direct_bye_ack_events.get(writer)
+                if ev is not None:
+                    ev.set()
+
         async def data_plane_liveness() -> None:
             # Verify the newly established path 4 times with IS-TCP-ALIVE?
             # so any immediate or delayed CGNAT RST/stale mapping drops fast.
@@ -1895,6 +1928,7 @@ class Server:
                     handle_tpp,
                     pong=mark_data_plane_pong,
                     addr_control=handle_addr_control,
+                    bye_control=handle_bye_control,
                 )
                 packet_count += 1
                 if packet_count == 1:
@@ -1957,7 +1991,10 @@ class Server:
                 self.store.update_peer(peer_id, transport="-", endpoint=None)
                 released_owner = True
             if released_owner:
-                if time.monotonic() - established_at < 15.0 and not getattr(self, "_stopping", False):
+                clean_bye = writer in self._direct_bye_received or getattr(self, "_stopping", False)
+                self._direct_bye_received.discard(writer)
+                self._direct_bye_ack_events.pop(writer, None)
+                if time.monotonic() - established_at < 15.0 and not clean_bye:
                     self._advance_port_pool_offset(family, "early-close")
                     await self._rotate_direct_port(family, "early-close")
                 await self._after_direct_data(peer_id)
@@ -2735,6 +2772,48 @@ class Server:
 
         await self._announce_overlay_update()
         await self._broadcast_addr_info()
+
+    async def _graceful_bye_all(self, timeout: float = 15.0) -> None:
+        self._stopping = True
+        waits: list[asyncio.Future | asyncio.Task] = []
+        bye_payload = ControlMessage("BYE!", {"Peer-ID": self.config.peer_id}).encode()
+
+        for peer_id, writer in list(self.direct_writers.items()):
+            if writer is None or getattr(writer, "is_closing", lambda: False)():
+                continue
+            ev = asyncio.Event()
+            self._direct_bye_ack_events[writer] = ev
+            try:
+                writer.write(bye_payload)
+                await writer.drain()
+                waits.append(asyncio.create_task(ev.wait()))
+            except (ConnectionError, OSError):
+                self._direct_bye_ack_events.pop(writer, None)
+
+        coord_writer = getattr(self, "_coordinator_writer", None)
+        if coord_writer is not None and not getattr(coord_writer, "is_closing", lambda: False)():
+            coord_ev = asyncio.Event()
+            self._coord_bye_ack_event = coord_ev
+            try:
+                coord_writer.write(bye_payload)
+                await coord_writer.drain()
+                waits.append(asyncio.create_task(coord_ev.wait()))
+            except (ConnectionError, OSError):
+                self._coord_bye_ack_event = None
+
+        if waits:
+            try:
+                await asyncio.wait_for(asyncio.gather(*waits, return_exceptions=True), timeout=timeout)
+            except asyncio.TimeoutError:
+                pass
+            for task in waits:
+                if not task.done():
+                    task.cancel()
+
+        for writer in list(self.direct_writers.values()):
+            _close_with_reset(writer)
+        if coord_writer is not None:
+            _close_with_reset(coord_writer)
 
     async def _config_reload_loop(self) -> None:
         while True:

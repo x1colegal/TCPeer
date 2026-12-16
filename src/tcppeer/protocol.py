@@ -19,6 +19,7 @@ COMMANDS = frozenset(
         "ENDPOINT-INFO", "ENDPOINT-QUERY", "PUNCH-READY", "PUNCH-GO", "PUNCH-SUCCESS", "PING", "PONG",
         "KEEPALIVE", "TPP-PING", "TPP-PONG", "IS-TCP-ALIVE?", "TCP-IS-ALIVE!",
         "TPAP-GET", "TPAP-REPLY",
+        "BYE!", "BYE-ACK",
         "ERROR", "DISCONNECT",
     }
 )
@@ -701,7 +702,7 @@ def decode_data(frame: bytes) -> bytes:
 
 async def read_data(
     reader, writer=None, activity=None, tpp=None, pong=None, addr_control=None,
-    *, return_on_addr: bool = False,
+    *, return_on_addr: bool = False, bye_control=None,
 ) -> bytes:
     """Read raw IP packets and top-level TPCP liveness from one TCP stream."""
     while True:
@@ -796,6 +797,15 @@ async def read_data(
                     activity()
                 if return_on_addr:
                     return b""
+                continue
+            if control.command in {"BYE!", "BYE-ACK"}:
+                cb = bye_control or addr_control
+                if cb is not None:
+                    result = cb(control)
+                    if hasattr(result, "__await__"):
+                        await result
+                if activity is not None:
+                    activity()
                 continue
             raise ProtocolError(f"invalid data-plane TPCP message: {message[:100]!r}")
 

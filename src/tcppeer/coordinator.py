@@ -470,6 +470,13 @@ class Coordinator:
                 else:
                     LOG.info("Punch succeeded for %s; released busy lease", peer.peer_id)
                 self._wake_deferred_punches(peer.network, peer.peer_id, target_id)
+        elif message.command == "BYE!":
+            LOG.info("Peer %s (%s) sent BYE!; sending BYE-ACK and closing with RST", peer.peer_id, peer.network)
+            try:
+                await self.send(peer.writer, "BYE-ACK", **{"Peer-ID": "coordinator"})
+            except ConnectionError:
+                pass
+            _close_with_reset(peer.writer)
         elif message.command == "DISCONNECT":
             _close_with_reset(peer.writer)
         else:

@@ -112,6 +112,10 @@ class Client(Server):
         self._secondary_assignments: dict[str, PeerAddressAssignment] = {}
         self._secondary_pending: dict[str, list[object]] = {}
         self._config_path: Path | None = None
+        self._direct_bye_ack_events: dict[object, asyncio.Event] = {}
+        self._direct_bye_received: set[object] = set()
+        self._coord_bye_ack_event: asyncio.Event | None = None
+        self._stopping = False
         self._pending_tpp_pings = {}
         self._active_server_ipv6 = ipaddress.IPv6Address("::")
         self._overlay_ipv4: ipaddress.IPv4Address | None = None
@@ -211,6 +215,7 @@ class Client(Server):
             for task in done:
                 task.result()
         finally:
+            await self._graceful_bye_all(timeout=15.0)
             for task in self._tasks:
                 task.cancel()
             for listener in self._listeners:

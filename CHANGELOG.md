@@ -10,6 +10,11 @@ All notable changes to TCPeer are documented in this file.
 - Initialize `_preferred_port_offsets` in `Client.__init__` (`client.py`).
 - Close coordinator and server control/mapping sockets with `SO_LINGER(1, 0)` + `transport.abort()` (`coordinator.py`, `server.py`) so restarting `tcppeer-server` on the same host does not leave `LAST-ACK` sockets blocking reconnects.
 
+## [1.0-beta.135] - 2026-12-15
+
+### Added
+- Implement graceful `TPCP/2 BYE!` -> `TPCP/2 BYE-ACK` -> `TCP RST` handshake (with 15s background wait on disconnect) for Mesh, Exit Node Direct, and Coordinator connections across Python and Android.
+
 ## [1.0-beta.134] - 2026-12-15
 
 ### Changed

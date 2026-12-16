@@ -36,6 +36,7 @@ import com.tcppeer.android.protocol.ProtocolException
 import com.tcppeer.android.protocol.TcpPeerProtocol
 import com.tcppeer.android.protocol.TransportPolicy
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -43,6 +44,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -103,7 +105,11 @@ class TcpPeerVpnService : VpnService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var connectionJob: Job? = null
     private var coordinatorSocket: Socket? = null
+    @Volatile private var activeCoordinatorOutput: java.io.OutputStream? = null
     private var directSocket: Socket? = null
+    private val byeAckSignals = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
+    private val cleanByeSockets: MutableSet<Socket> =
+        Collections.newSetFromMap(ConcurrentHashMap<Socket, Boolean>())
     private val meshSockets = ConcurrentHashMap<String, Socket>()
     private val meshSocketKeys = ConcurrentHashMap<String, String>()
     private val meshEndpoints = ConcurrentHashMap<String, String>()
@@ -546,6 +552,7 @@ class TcpPeerVpnService : VpnService() {
         )
         val controlInput = coordinator.getInputStream()
         val controlOutput = coordinator.getOutputStream()
+        activeCoordinatorOutput = controlOutput
 
         updateConnecting("Authenticating with coordinator and discovering endpoints.")
         writeCoordinatorControl(controlOutput, ControlMessage("AUTH", linkedMapOf(
@@ -903,7 +910,7 @@ class TcpPeerVpnService : VpnService() {
                 tunPackets.consume()
             }
             tunWriterJob.invokeOnCompletion { error ->
-                if (error != null && error !is CancellationException) {
+                if (error != null && error !is CancellationException && !disconnectRequested.get()) {
                     Log.e(
                         TAG,
                         "TUN writer stopped unexpectedly; closing the primary direct socket to reconnect",
@@ -1204,6 +1211,27 @@ class TcpPeerVpnService : VpnService() {
 
                             "PONG" -> recordCoordPong(message)
 
+                            "BYE!" -> {
+                                cleanByeSockets.add(coordinator)
+                                writeCoordinatorControl(
+                                    controlOutput,
+                                    ControlMessage("BYE-ACK", mapOf("Peer-ID" to config.peerId)),
+                                )
+                                closeWithReset(coordinator)
+                                throw ProtocolException("Coordinator closed with BYE!")
+                            }
+
+                            "BYE-ACK" -> {
+                                Log.i(TAG, "Received BYE-ACK from coordinator")
+                                cleanByeSockets.add(coordinator)
+                                byeAckSignals.remove("coordinator")?.complete(Unit)
+                                closeWithReset(coordinator)
+                                if (disconnectRequested.get()) {
+                                    break
+                                }
+                                throw CancellationException("Coordinator BYE-ACK received")
+                            }
+
                             "AUTH-ERROR", "DISCONNECT" -> {
                                 throw ProtocolException(
                                     message.field("Reason")
@@ -1251,6 +1279,7 @@ class TcpPeerVpnService : VpnService() {
                 }
             }
             coordinatorControlJob.invokeOnCompletion { error ->
+                byeAckSignals.remove("coordinator")?.complete(Unit)
                 if (error != null && error !is CancellationException) {
                     // java.io blocking reads do not observe coroutine
                     // cancellation. Without closing this socket, peerToTun can
@@ -1282,8 +1311,10 @@ class TcpPeerVpnService : VpnService() {
                 )
             } finally {
                 closeDirectListeners()
-                meshSockets.values.forEach(::closeQuietly)
-                coordinatorControlJob.cancel()
+                if (!disconnectRequested.get()) {
+                    meshSockets.values.forEach(::closeQuietly)
+                    coordinatorControlJob.cancel()
+                }
                 passiveIpv4AcceptJob.cancel()
                 passiveIpv6AcceptJob.cancel()
                 tunPackets.close()
@@ -1387,7 +1418,13 @@ class TcpPeerVpnService : VpnService() {
                         output,
                         { lastRx.set(System.nanoTime()) },
                         { lastPong.set(System.nanoTime()) },
-                        addrControl = { message -> handleSecondaryAddrControl(peerId, message) },
+                        addrControl = { message ->
+                            if (message.command == "BYE!" || message.command == "BYE-ACK") {
+                                handleDataPlaneByeControl(peerId, socket, output, message, config.peerId)
+                            } else {
+                                handleSecondaryAddrControl(peerId, message)
+                            }
+                        },
                     ) { command, identifier, timestamp ->
                         handleTppControl(peerId, command, identifier)
                     }
@@ -1395,6 +1432,7 @@ class TcpPeerVpnService : VpnService() {
                     processInboundPacket(packet, peerId, overlayIpv6, output, tunPackets)
                 }
             } finally {
+                byeAckSignals.remove(peerId)?.complete(Unit)
                 secondaryRefresh?.cancel()
                 liveness.cancel()
                 keepalive.cancel()
@@ -1411,7 +1449,7 @@ class TcpPeerVpnService : VpnService() {
                 }
                 if (removed) {
                     updateConnectedUsing(peerId, "-", "-")
-                    if (android.os.SystemClock.elapsedRealtime() - establishedAtMs < 15_000L && !disconnectRequested.get()) {
+                    if (!cleanByeSockets.remove(socket) && android.os.SystemClock.elapsedRealtime() - establishedAtMs < 15_000L && !disconnectRequested.get()) {
                         rotateDirectPort(family, config.directPort, "mesh-outbound-early-close")
                     }
                 }
@@ -1532,7 +1570,13 @@ class TcpPeerVpnService : VpnService() {
                         output,
                         { lastRx.set(System.nanoTime()) },
                         { lastPong.set(System.nanoTime()) },
-                        addrControl = { message -> handleSecondaryAddrControl(peerId, message) },
+                        addrControl = { message ->
+                            if (message.command == "BYE!" || message.command == "BYE-ACK") {
+                                handleDataPlaneByeControl(peerId, socket, output, message, config.peerId)
+                            } else {
+                                handleSecondaryAddrControl(peerId, message)
+                            }
+                        },
                     ) { command, identifier, timestamp ->
                         handleTppControl(peerId, command, identifier)
                     }
@@ -1540,22 +1584,25 @@ class TcpPeerVpnService : VpnService() {
                     processInboundPacket(packet, peerId, overlayIpv6, output, tunPackets)
                 }
             } finally {
+                byeAckSignals.remove(peerId)?.complete(Unit)
                 secondaryRefresh?.cancel()
                 liveness.cancel()
                 keepalive.cancel()
                 val meshFamily = if (socket.localAddress is Inet6Address) DirectFamily.IPV6 else DirectFamily.IPV4
-                if (android.os.SystemClock.elapsedRealtime() - establishedAtMs < 15_000L && !disconnectRequested.get()) {
+                if (!cleanByeSockets.remove(socket) && android.os.SystemClock.elapsedRealtime() - establishedAtMs < 15_000L && !disconnectRequested.get()) {
                     rotateDirectPort(meshFamily, config.directPort, "mesh-inbound-early-close")
                 }
             }
         } catch (error: Exception) {
-            Log.w(
-                TAG,
-                "Mesh accepted socket closed peer_id=$peerId family=${socketFamily(socket)} " +
-                    "socket=${socketToken(socket)} local=${socket.localSocketAddress} " +
-                    "remote=${socket.remoteSocketAddress} reason=${error.message}",
-                error,
-            )
+            if (!cleanByeSockets.contains(socket) && !disconnectRequested.get()) {
+                Log.w(
+                    TAG,
+                    "Mesh accepted socket closed peer_id=$peerId family=${socketFamily(socket)} " +
+                        "socket=${socketToken(socket)} local=${socket.localSocketAddress} " +
+                        "remote=${socket.remoteSocketAddress} reason=${error.message}",
+                    error,
+                )
+            }
         } finally {
             output?.let { peerOutputs.remove(peerId, it) }
             val removed = synchronized(meshAdoptionLock) {
@@ -2735,7 +2782,8 @@ class TcpPeerVpnService : VpnService() {
                 events = OsConstants.POLLIN.toShort()
             }
 
-            while (currentCoroutineContext().isActive) {
+            try {
+            while (currentCoroutineContext().isActive && !disconnectRequested.get()) {
                 val latestInput = currentTunInput.get()
                 if (latestInput !== activeInput) {
                     activeInput = latestInput
@@ -2828,6 +2876,12 @@ class TcpPeerVpnService : VpnService() {
                     packetBatch = 0
                 }
             }
+            } catch (err: Exception) {
+                if (err is CancellationException || !disconnectRequested.get()) throw err
+            }
+            if (disconnectRequested.get()) {
+                kotlinx.coroutines.awaitCancellation()
+            }
         }
         val pingRequests = launch(Dispatchers.IO) {
             TcpPeerRuntime.pingTarget.collectLatest { request ->
@@ -2899,7 +2953,10 @@ class TcpPeerVpnService : VpnService() {
                     { lastDataPlaneRx.set(System.nanoTime()) },
                     { lastDataPlanePong.set(System.nanoTime()) },
                     addrControl = { message ->
-                        val cur = currentAddressAssignment
+                        if (message.command == "BYE!" || message.command == "BYE-ACK") {
+                            handleDataPlaneByeControl(primaryPeerId, directSocket, directOutput, message, config.peerId)
+                        } else {
+                            val cur = currentAddressAssignment
                         val updated = if (cur != null && message.command == "TPAP-REPLY") {
                             when (message.field("IP-Protocol")?.trim()?.lowercase()) {
                                 "ipv4" -> AddressNegotiation.mergeTpapIpv4(
@@ -2951,6 +3008,7 @@ class TcpPeerVpnService : VpnService() {
                                     )
                                 }
                         }
+                        }
                     },
                 ) { command, identifier, timestamp ->
                     handleTppControl(primaryPeerId, command, identifier)
@@ -2990,6 +3048,7 @@ class TcpPeerVpnService : VpnService() {
                 dataPlaneLiveness.onJoin { }
             }
         } finally {
+            byeAckSignals.remove(primaryPeerId)?.complete(Unit)
             tunToPeer.cancel()
             peerToTun.cancel()
             pingRequests.cancel()
@@ -3004,7 +3063,7 @@ class TcpPeerVpnService : VpnService() {
             // Closing the socket first also wakes both blocked read and write.
             closeQuietly(directSocket)
             closeQuietly(currentTunInput.get())
-            if (android.os.SystemClock.elapsedRealtime() - establishedAtMs < 15_000L && !disconnectRequested.get()) {
+            if (!cleanByeSockets.remove(directSocket) && android.os.SystemClock.elapsedRealtime() - establishedAtMs < 15_000L && !disconnectRequested.get()) {
                 val primaryFamily = if (directSocket.localAddress is Inet6Address) DirectFamily.IPV6 else DirectFamily.IPV4
                 rotateDirectPort(primaryFamily, activeDirectPorts[primaryFamily] ?: 7444, "primary-early-close")
             }
@@ -3171,23 +3230,133 @@ class TcpPeerVpnService : VpnService() {
         return "${InetAddress.getByAddress(bytes).hostAddress}/$prefixLength"
     }
 
+    private fun handleDataPlaneByeControl(
+        peerId: String,
+        socket: Socket,
+        output: java.io.OutputStream?,
+        message: ControlMessage,
+        myPeerId: String,
+    ) {
+        cleanByeSockets.add(socket)
+        if (message.command == "BYE!") {
+            if (output != null) {
+                runCatching {
+                    synchronized(output) {
+                        TcpPeerProtocol.writeControl(output, ControlMessage("BYE-ACK", mapOf("Peer-ID" to myPeerId)))
+                        output.flush()
+                    }
+                }
+            }
+            closeWithReset(socket)
+        } else if (message.command == "BYE-ACK") {
+            Log.i(TAG, "Received BYE-ACK from peer=$peerId")
+            byeAckSignals.remove(peerId)?.complete(Unit)
+            closeWithReset(socket)
+        }
+    }
+
+    private fun closeWithReset(socket: Socket?) {
+        if (socket == null) return
+        runCatching { socket.setSoLinger(true, 0) }
+        runCatching { socket.close() }
+    }
+
     private fun disconnect() {
         setConnectionDesired(false)
         disconnectRequested.set(true)
-        connectionGeneration.incrementAndGet()
+        val disconnectGeneration = connectionGeneration.incrementAndGet()
         val stoppedJob = connectionJob
         connectionJob = null
-        stoppedJob?.cancel()
-        closeResources()
-        releaseConnectionWakeLock()
+        val config = activeVpnConfig
+        val coordSock = coordinatorSocket
+        val coordOut = activeCoordinatorOutput
+        val dirSock = directSocket
+        val meshCopy = meshSockets.toMap()
+        val peerOuts = activePeerOutputs.toMap()
+        val myPeerId = config?.peerId.orEmpty()
+        val hasActiveSockets = (coordSock != null && !coordSock.isClosed) ||
+            (dirSock != null && !dirSock.isClosed) ||
+            meshCopy.values.any { !it.isClosed }
+
         TcpPeerRuntime.replace(VpnRuntimeState())
         TcpPeerRuntime.setServiceActive(false)
-        removeForegroundNotification()
-        // Disconnect is authoritative. stopSelfResult(startId) can refuse to
-        // stop when Android has delivered a newer start request,
-        // leaving Android's VPN network and routes registered even though all
-        // TCPeer sockets are already closed and the UI says Disconnected.
-        stopAfterConnectivityRefresh()
+        closeTunnelOnly()
+        if (!hasActiveSockets || myPeerId.isEmpty()) {
+            stoppedJob?.cancel()
+            closeResources()
+            releaseConnectionWakeLock()
+            removeForegroundNotification()
+            stopAfterConnectivityRefresh()
+            return
+        }
+
+        // Keep foreground service alive in background up to 15s while waiting for BYE-ACKs,
+        // then send TCP RST and stop the background service.
+        showForeground(ConnectionStatus.DISCONNECTED)
+        serviceScope.launch(Dispatchers.IO) {
+            val targets = mutableListOf<Pair<String, Socket>>()
+            val directPeerId = config?.targetPeerId
+            if (dirSock != null && !dirSock.isClosed && directPeerId != null) {
+                val out = peerOuts[directPeerId]
+                if (out != null) {
+                    val ack = CompletableDeferred<Unit>()
+                    byeAckSignals[directPeerId] = ack
+                    cleanByeSockets.add(dirSock)
+                    targets.add(directPeerId to dirSock)
+                    runCatching {
+                        synchronized(out) {
+                            TcpPeerProtocol.writeControl(out, ControlMessage("BYE!", mapOf("Peer-ID" to myPeerId)))
+                            out.flush()
+                        }
+                    }.onFailure { ack.complete(Unit) }
+                }
+            }
+            meshCopy.forEach { (peerId, sock) ->
+                if (peerId != directPeerId && !sock.isClosed) {
+                    val out = peerOuts[peerId]
+                    if (out != null) {
+                        val ack = CompletableDeferred<Unit>()
+                        byeAckSignals[peerId] = ack
+                        cleanByeSockets.add(sock)
+                        targets.add(peerId to sock)
+                        runCatching {
+                            synchronized(out) {
+                                TcpPeerProtocol.writeControl(out, ControlMessage("BYE!", mapOf("Peer-ID" to myPeerId)))
+                                out.flush()
+                            }
+                        }.onFailure { ack.complete(Unit) }
+                    }
+                }
+            }
+            if (coordSock != null && !coordSock.isClosed && coordOut != null) {
+                val ack = CompletableDeferred<Unit>()
+                byeAckSignals["coordinator"] = ack
+                cleanByeSockets.add(coordSock)
+                targets.add("coordinator" to coordSock)
+                runCatching {
+                    writeCoordinatorControl(coordOut, ControlMessage("BYE!", mapOf("Peer-ID" to myPeerId)))
+                }.onFailure { ack.complete(Unit) }
+            }
+            Log.i(TAG, "Waiting BYE-ACK for targets=${targets.map { it.first }}")
+            val completedAll = withTimeoutOrNull(BYE_ACK_TIMEOUT_MS) {
+                targets.forEach { (key, _) ->
+                    byeAckSignals[key]?.await()
+                }
+                true
+            } ?: false
+            Log.i(TAG, "Finished BYE-ACK wait completedAll=$completedAll pending=${byeAckSignals.keys}")
+            targets.forEach { (key, sock) ->
+                byeAckSignals.remove(key)
+                closeWithReset(sock)
+            }
+            if (connectionGeneration.get() == disconnectGeneration && disconnectRequested.get()) {
+                stoppedJob?.cancel()
+                closeResources()
+                releaseConnectionWakeLock()
+                removeForegroundNotification()
+                stopSelf()
+            }
+        }
     }
 
     private fun stopAfterConnectivityRefresh() {
@@ -3342,19 +3511,20 @@ class TcpPeerVpnService : VpnService() {
     }
 
     @Synchronized
-    private fun closeResources() {
+    private fun closeTunnelOnly() {
         runCatching { setUnderlyingNetworks(null) }
         TcpPeerRuntime.stopContinuousPing()
-        // API 28 keeps the VPN file descriptor referenced by streams created
-        // from ParcelFileDescriptor.fileDescriptor. Close those owners first;
-        // closing only the ParcelFileDescriptor can leave Samsung's VPN icon
-        // and interface alive after TCPeer reports Disconnected.
         closeQuietly(tunnelInput)
         tunnelInput = null
         closeQuietly(tunnelOutput)
         tunnelOutput = null
         closeQuietly(tunnel)
         tunnel = null
+    }
+
+    @Synchronized
+    private fun closeResources() {
+        closeTunnelOnly()
         closeQuietly(directSocket)
         directSocket = null
         meshSockets.values.forEach(::closeQuietly)
@@ -3371,6 +3541,9 @@ class TcpPeerVpnService : VpnService() {
         closeDirectListeners()
         closeQuietly(coordinatorSocket)
         coordinatorSocket = null
+        activeCoordinatorOutput = null
+        byeAckSignals.clear()
+        cleanByeSockets.clear()
     }
 
     private fun createNotificationChannel() {
@@ -3465,6 +3638,7 @@ class TcpPeerVpnService : VpnService() {
         private const val DATA_PLANE_ACCOUNTING_BATCH = 64
         private const val DEVICE_REFRESH_INTERVAL_MS = 5_000L
         private const val COORDINATOR_LIST_STALE_MS = 15_000L
+        private const val BYE_ACK_TIMEOUT_MS = 15_000L
         private const val MESH_PUNCH_RETRY_MS = 5_000L
         private const val SERVICE_STATE_PREFERENCES = "tcppeer_service_state"
         private const val CONNECTION_DESIRED_KEY = "connection_desired"

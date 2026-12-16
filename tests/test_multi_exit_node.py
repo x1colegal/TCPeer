@@ -628,6 +628,78 @@ class Dhcpv6PdAndUnassignedDropTests(unittest.TestCase):
             client.config = ClientConfig.from_file(cli_cfg)
             asyncio.run(client._reload_config_once())
 
+    def test_bye_handshake_replies_bye_ack_and_closes_with_reset(self) -> None:
+        from unittest.mock import AsyncMock, MagicMock, patch
+        from tcppeer.coordinator import Coordinator
+        from tcppeer.protocol import ControlMessage, ProtocolError, read_data
+
+        async def run_test() -> None:
+            # 1. read_data dispatches BYE! and BYE-ACK to bye_control
+            reader = asyncio.StreamReader()
+            reader.feed_data(ControlMessage("BYE!", {"Peer-ID": "s24"}).encode())
+            reader.feed_data(ControlMessage("BYE-ACK", {"Peer-ID": "exit-1"}).encode())
+            reader.feed_eof()
+            writer = MagicMock()
+            seen = []
+            try:
+                await read_data(
+                    reader,
+                    writer,
+                    bye_control=lambda msg: seen.append((msg.command, msg.fields.get("Peer-ID"))),
+                )
+            except ProtocolError:
+                pass
+            self.assertEqual(seen, [("BYE!", "s24"), ("BYE-ACK", "exit-1")])
+
+            # 2. Coordinator handle_message(BYE!) replies BYE-ACK and closes with RST
+            coord = Coordinator(MagicMock())
+            coord_writer = MagicMock()
+            coord_writer.write = MagicMock()
+            coord_writer.drain = AsyncMock()
+            session = SimpleNamespace(
+                network="home",
+                peer_id="s24",
+                writer=coord_writer,
+                remote_addr="::1",
+            )
+            with patch("tcppeer.coordinator._close_with_reset") as mock_rst:
+                await coord.handle_message(
+                    session,
+                    ControlMessage("BYE!", {"Peer-ID": "s24"}),
+                )
+                mock_rst.assert_called_with(coord_writer)
+            written = coord_writer.write.call_args[0][0].decode("ascii")
+            self.assertIn("TPCP/2 BYE-ACK\r\n", written)
+            self.assertIn("Peer-ID: coordinator\r\n", written)
+
+            # 3. Server._graceful_bye_all sends BYE! and closes with RST
+            srv = object.__new__(Server)
+            srv.config = SimpleNamespace(peer_id="exit-1")
+            srv._direct_bye_ack_events = {}
+            srv._direct_bye_received = set()
+            srv._coord_bye_ack_event = None
+            srv_writer = MagicMock()
+            srv_writer.is_closing = MagicMock(return_value=False)
+            srv_writer.write = MagicMock()
+            srv_writer.drain = AsyncMock()
+            coord_srv_writer = MagicMock()
+            coord_srv_writer.is_closing = MagicMock(return_value=False)
+            coord_srv_writer.write = MagicMock()
+            coord_srv_writer.drain = AsyncMock()
+            srv.direct_writers = {"s24": srv_writer}
+            srv._coordinator_writer = coord_srv_writer
+
+            with patch("tcppeer.server._close_with_reset") as mock_srv_rst:
+                await srv._graceful_bye_all(timeout=0.02)
+                self.assertEqual(mock_srv_rst.call_count, 2)
+            srv_written = srv_writer.write.call_args[0][0].decode("ascii")
+            self.assertIn("TPCP/2 BYE!\r\n", srv_written)
+            self.assertIn("Peer-ID: exit-1\r\n", srv_written)
+            coord_srv_written = coord_srv_writer.write.call_args[0][0].decode("ascii")
+            self.assertIn("TPCP/2 BYE!\r\n", coord_srv_written)
+
+        asyncio.run(run_test())
+
 
 if __name__ == "__main__":
     unittest.main()

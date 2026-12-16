@@ -428,7 +428,7 @@ object TcpPeerProtocol {
                             activity?.invoke()
                             continue
                         }
-                        "TPAP-GET", "TPAP-REPLY" -> {
+                        "TPAP-GET", "TPAP-REPLY", "BYE!", "BYE-ACK" -> {
                             addrControl?.invoke(control)
                             activity?.invoke()
                             if (returnOnAddrControl) return ByteArray(0)
@@ -511,7 +511,7 @@ object TcpPeerProtocol {
                             tpp?.invoke(control.command, identifier, timestamp)
                             activity?.invoke()
                         }
-                        "TPAP-GET", "TPAP-REPLY" -> {
+                        "TPAP-GET", "TPAP-REPLY", "BYE!", "BYE-ACK" -> {
                             addrControl?.invoke(control)
                             activity?.invoke()
                         }
@@ -550,7 +550,7 @@ private fun InputStream.readDataPlaneTpcp(first: Int): ControlMessage {
         }
     }
     val message = TcpPeerProtocol.readControl(ByteArrayInputStream(bytes.copyOf(size)))
-    if (message.command !in setOf("PING", "KEEPALIVE", "PONG", "IS-TCP-ALIVE?", "TCP-IS-ALIVE!", "TPP-PING", "TPP-PONG", "TPAP-GET", "TPAP-REPLY"))
+    if (message.command !in setOf("PING", "KEEPALIVE", "PONG", "IS-TCP-ALIVE?", "TCP-IS-ALIVE!", "TPP-PING", "TPP-PONG", "TPAP-GET", "TPAP-REPLY", "BYE!", "BYE-ACK"))
         throw ProtocolException("Invalid data-plane TPCP message")
     return message
 }
