@@ -110,7 +110,7 @@ class Coordinator:
         self.admin_server: asyncio.AbstractServer | None = None
         self._punch_lock = asyncio.Lock()
         self._active_direct_sessions: dict[
-            tuple[str, str, str], tuple[float, float]
+            tuple[str, str, str], tuple[tuple[float, float], float]
         ] = {}
         self._last_local_punch: dict[
             tuple[str, str, str], tuple[tuple[float, float], float]
@@ -472,7 +472,7 @@ class Coordinator:
                 target = self.peers.get((peer.network, peer.last_punch_peer))
                 if target is not None:
                     pair = self._pair_key(peer, target)
-                    self._active_direct_sessions[pair] = self._pair_sessions(peer, target)
+                    self._active_direct_sessions[pair] = (self._pair_sessions(peer, target), time.monotonic())
 
             LOG.info(
                 "Peer %s overlay updated: IPv4=%s IPv6=%s",
@@ -536,7 +536,7 @@ class Coordinator:
                     target = self.peers.get(target_key)
                     if target is not None:
                         pair = self._pair_key(peer, target)
-                        self._active_direct_sessions[pair] = self._pair_sessions(peer, target)
+                        self._active_direct_sessions[pair] = (self._pair_sessions(peer, target), time.monotonic())
                     LOG.info(
                         "Punch succeeded between %s and %s; released busy lease",
                         peer.peer_id, target_id,
@@ -734,15 +734,19 @@ class Coordinator:
     async def _punch_go(self, left: RegisteredPeer, right: RegisteredPeer) -> None:
         pair = self._pair_key(left, right)
         sessions = self._pair_sessions(left, right)
-        if self._active_direct_sessions.get(pair) == sessions:
-            left.ready_for.discard(right.peer_id)
-            right.ready_for.discard(left.peer_id)
-            LOG.info(
-                "Ignoring duplicate punch for active direct pair %s and %s",
-                left.peer_id, right.peer_id,
-            )
-            return
         now = time.monotonic()
+        active_entry = self._active_direct_sessions.get(pair)
+        if active_entry is not None:
+            active_sessions, marked_at = active_entry
+            if active_sessions == sessions and (now - marked_at) < 5.0:
+                left.ready_for.discard(right.peer_id)
+                right.ready_for.discard(left.peer_id)
+                LOG.info(
+                    "Ignoring duplicate punch for active direct pair %s and %s",
+                    left.peer_id, right.peer_id,
+                )
+                return
+            self._active_direct_sessions.pop(pair, None)
         left_key = (left.network, left.peer_id)
         right_key = (right.network, right.peer_id)
         left_busy = self._punch_busy_until.get(left_key, 0.0)

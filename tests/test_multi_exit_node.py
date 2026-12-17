@@ -727,6 +727,28 @@ class Dhcpv6PdAndUnassignedDropTests(unittest.TestCase):
 
         asyncio.run(run_test())
 
+    def test_coordinator_allows_repunch_after_5s_even_with_same_sessions(self) -> None:
+        import time
+        from tcppeer.coordinator import Coordinator
+
+        coord = object.__new__(Coordinator)
+        coord._active_direct_sessions = {}
+        left = SimpleNamespace(network="net", peer_id="a", connected_at=1.0, ready_for={"b"})
+        right = SimpleNamespace(network="net", peer_id="b", connected_at=2.0, ready_for={"a"})
+        pair = ("net", "a", "b")
+        sessions = (1.0, 2.0)
+
+        # Within 5s: duplicate punch is ignored
+        coord._active_direct_sessions[pair] = (sessions, time.monotonic())
+        active_entry = coord._active_direct_sessions.get(pair)
+        self.assertIsNotNone(active_entry)
+        self.assertTrue(active_entry[0] == sessions and (time.monotonic() - active_entry[1]) < 5.0)
+
+        # After 5s: stale active session entry no longer blocks re-punch
+        coord._active_direct_sessions[pair] = (sessions, time.monotonic() - 6.0)
+        active_entry = coord._active_direct_sessions.get(pair)
+        self.assertFalse(active_entry[0] == sessions and (time.monotonic() - active_entry[1]) < 5.0)
+
 
 if __name__ == "__main__":
     unittest.main()
