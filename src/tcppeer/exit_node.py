@@ -193,13 +193,14 @@ class ExitNodeFirewall:
             except subprocess.CalledProcessError as fallback_exc:
                 raise ExitNodeError(f"nftables rejected the TCPeer rules: {fallback_exc.stderr.strip()}") from fallback_exc
             upstream = ()
-        self._ensure_host_input_accepts()
+        self._remove_host_input_accepts()
         LOG.info(
             "Enabled forwarding with NAT44=%s NAT66=%s software-flow-offload=%s on %s",
             self.config.nat44, self.nat66_enabled, bool(upstream), self.interface,
         )
 
     def close(self) -> None:
+        self._remove_host_input_accepts()
         self._delete_tables()
 
     def _ruleset(
@@ -327,61 +328,38 @@ class ExitNodeFirewall:
                         devices.add(fields[index])
         return tuple(sorted(devices))
 
-    def _ensure_host_input_accepts(self) -> None:
-        """Insert accepts into existing priority-filter INPUT base chains.
-
-        An accept verdict in our separate base chain is not final: a later
-        INPUT base chain can still drop the packet. Insert at the front of the
-        chains that make the host's normal filter decision as well.
-        """
+    def _remove_host_input_accepts(self) -> None:
+        """Remove any legacy tcppeer-open-input rules from host INPUT chains."""
         try:
             result = subprocess.run(
                 ("nft", "-j", "-a", "list", "ruleset"),
                 check=True, capture_output=True, text=True,
             )
             objects = json.loads(result.stdout).get("nftables", [])
-        except (FileNotFoundError, subprocess.CalledProcessError, json.JSONDecodeError) as exc:
-            raise ExitNodeError(f"cannot inspect nftables INPUT chains: {exc}") from exc
-
-        existing: set[tuple[str, str, str]] = set()
-        chains: set[tuple[str, str, str]] = set()
-        for item in objects:
-            rule = item.get("rule")
-            if rule and rule.get("comment") == _INPUT_RULE_COMMENT:
-                existing.add((str(rule.get("family")), str(rule.get("table")), str(rule.get("chain"))))
-            chain = item.get("chain")
-            if not chain or chain.get("hook") != "input" or chain.get("type") != "filter":
-                continue
-            family = str(chain.get("family"))
-            table = str(chain.get("table"))
-            name = str(chain.get("name"))
-            priority = chain.get("prio", chain.get("priority", 0))
-            if priority not in {0, "filter"} or table.startswith("tcppeer_input"):
-                continue
-            if family not in {"ip", "ip6", "inet"}:
-                continue
-            if not _NFT_IDENTIFIER.fullmatch(table) or not _NFT_IDENTIFIER.fullmatch(name):
-                LOG.warning("Skipping nftables chain with unsupported identifier: %s %s %s", family, table, name)
-                continue
-            chains.add((family, table, name))
+        except (FileNotFoundError, subprocess.CalledProcessError, json.JSONDecodeError):
+            return
 
         commands: list[str] = []
-        for family, table, chain in sorted(chains - existing):
-            protocols = "tcp, udp, icmp" if family == "ip" else "tcp, udp, ipv6-icmp"
-            if family == "inet":
-                protocols = "tcp, udp, icmp, ipv6-icmp"
-            commands.append(
-                f'insert rule {family} {table} {chain} meta l4proto {{ {protocols} }} '
-                f'counter accept comment "{_INPUT_RULE_COMMENT}"'
-            )
+        for item in objects:
+            rule = item.get("rule")
+            if not rule or rule.get("comment") != _INPUT_RULE_COMMENT:
+                continue
+            family = str(rule.get("family") or "")
+            table = str(rule.get("table") or "")
+            chain = str(rule.get("chain") or "")
+            handle = rule.get("handle")
+            if (
+                family in {"ip", "ip6", "inet"}
+                and _NFT_IDENTIFIER.fullmatch(table)
+                and _NFT_IDENTIFIER.fullmatch(chain)
+                and isinstance(handle, int)
+            ):
+                commands.append(f"delete rule {family} {table} {chain} handle {handle}")
         if commands:
-            try:
-                subprocess.run(
-                    ("nft", "-f", "-"), input="\n".join(commands) + "\n",
-                    check=True, capture_output=True, text=True,
-                )
-            except subprocess.CalledProcessError as exc:
-                raise ExitNodeError(f"cannot open host TCP/UDP/ICMP input: {exc.stderr.strip()}") from exc
+            subprocess.run(
+                ("nft", "-f", "-"), input="\n".join(commands) + "\n",
+                check=False, capture_output=True, text=True,
+            )
 
     def _delete_tables(self) -> None:
         tables = list(self.tables)

@@ -749,6 +749,31 @@ class Dhcpv6PdAndUnassignedDropTests(unittest.TestCase):
         active_entry = coord._active_direct_sessions.get(pair)
         self.assertFalse(active_entry[0] == sessions and (time.monotonic() - active_entry[1]) < 5.0)
 
+    def test_exit_node_removes_legacy_host_input_accept_rules(self) -> None:
+        import json
+        from tcppeer.exit_node import ExitNodeFirewall
+
+        exit_node = object.__new__(ExitNodeFirewall)
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append((cmd, kwargs.get("input")))
+            if cmd == ("nft", "-j", "-a", "list", "ruleset"):
+                return SimpleNamespace(stdout=json.dumps({
+                    "nftables": [
+                        {"rule": {"family": "ip", "table": "filter", "chain": "INPUT", "handle": 7, "comment": "tcppeer-open-input"}},
+                        {"rule": {"family": "ip6", "table": "filter", "chain": "INPUT", "handle": 9, "comment": "other-rule"}},
+                    ]
+                }))
+            return SimpleNamespace(stdout="", returncode=0)
+
+        with patch("tcppeer.exit_node.subprocess.run", side_effect=fake_run):
+            exit_node._remove_host_input_accepts()
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1][0], ("nft", "-f", "-"))
+        self.assertEqual(calls[1][1], "delete rule ip filter INPUT handle 7\n")
+
 
 if __name__ == "__main__":
     unittest.main()

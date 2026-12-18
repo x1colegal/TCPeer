@@ -5,6 +5,7 @@ All notable changes to TCPeer are documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- Stop inserting global `tcppeer-open-input` `ACCEPT` rules into host `INPUT` firewall chains and clean up any legacy `tcppeer-open-input` rules (`exit_node.py`), so user firewall blocks are never bypassed.
 - Allow Coordinator to re-coordinate `Simultaneous-Open` when both peers request `PUNCH-READY` >5s after a previous `PUNCH-SUCCESS` on the same coordinator sessions (`coordinator.py`), fixing stuck direct reconnects after data-plane timeouts.
 - Handle `SIGTERM` in `server.py`, `client.py`, and `coordinator.py` and implement `BYE!` -> `BYE-ACK` -> `TCP RST` graceful teardown in `Coordinator` so `systemctl restart` cleanly tears down control and peer connections.
 
