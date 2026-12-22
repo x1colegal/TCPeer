@@ -161,29 +161,28 @@ class Client(Server):
                 max_attempts=max_attempts,
             )
         finally:
-            if not uses_primary_port:
-                return
-            local_address = (
-                self._direct_bind_ipv6 if family == socket.AF_INET6
-                else self._direct_bind_ipv4
-            ) or ("::" if family == socket.AF_INET6 else "0.0.0.0")
-            candidate = socket.socket(family, socket.SOCK_STREAM, socket.IPPROTO_TCP)
-            set_ipv6_prefer_public(candidate)
-            candidate.setblocking(False)
-            candidate.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            if hasattr(socket, "SO_REUSEPORT"):
-                candidate.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-            try:
-                candidate.bind((local_address, self.config.direct_port))
-            except OSError as exc:
-                candidate.close()
-                LOG.warning(
-                    "Could not restore TCP%s hole-punch candidate after endpoint discovery: %s",
-                    6 if family == socket.AF_INET6 else 4,
-                    exc,
-                )
-            else:
-                self._direct_candidates[family] = candidate
+            if uses_primary_port:
+                local_address = (
+                    self._direct_bind_ipv6 if family == socket.AF_INET6
+                    else self._direct_bind_ipv4
+                ) or ("::" if family == socket.AF_INET6 else "0.0.0.0")
+                candidate = socket.socket(family, socket.SOCK_STREAM, socket.IPPROTO_TCP)
+                set_ipv6_prefer_public(candidate)
+                candidate.setblocking(False)
+                candidate.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                if hasattr(socket, "SO_REUSEPORT"):
+                    candidate.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+                try:
+                    candidate.bind((local_address, self.config.direct_port))
+                except OSError as exc:
+                    candidate.close()
+                    LOG.warning(
+                        "Could not restore TCP%s hole-punch candidate after endpoint discovery: %s",
+                        6 if family == socket.AF_INET6 else 4,
+                        exc,
+                    )
+                else:
+                    self._direct_candidates[family] = candidate
 
     async def run(self) -> None:
         configure_tcp_socket_buffer_limits()

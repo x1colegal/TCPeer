@@ -774,6 +774,41 @@ class Dhcpv6PdAndUnassignedDropTests(unittest.TestCase):
         self.assertEqual(calls[1][0], ("nft", "-f", "-"))
         self.assertEqual(calls[1][1], "delete rule ip filter INPUT handle 7\n")
 
+    def test_coordinator_waits_for_full_port_pool_before_punch_ready(self) -> None:
+        import time
+        from tcppeer.coordinator import Coordinator
+
+        now = time.monotonic()
+        # Incomplete IPv6 pool within grace period -> not ready
+        partial = SimpleNamespace(
+            connected_at=now,
+            local_ipv6="2001:db8::1",
+            local_ipv4="192.168.1.10",
+            ipv6_port_pool=[(7444, 10001)],
+            ipv4_port_pool=[(7444, 20001)],
+        )
+        self.assertFalse(Coordinator._peer_ports_ready(partial))
+
+        # Full 8-port pools for both families -> ready
+        full = SimpleNamespace(
+            connected_at=now,
+            local_ipv6="2001:db8::1",
+            local_ipv4="192.168.1.10",
+            ipv6_port_pool=[(7444 + i, 10000 + i) for i in range(8)],
+            ipv4_port_pool=[(7444 + i, 20000 + i) for i in range(8)],
+        )
+        self.assertTrue(Coordinator._peer_ports_ready(full))
+
+        # After grace period -> ready even with partial pool
+        expired = SimpleNamespace(
+            connected_at=now - 20.0,
+            local_ipv6="2001:db8::1",
+            local_ipv4="192.168.1.10",
+            ipv6_port_pool=[(7444, 10001)],
+            ipv4_port_pool=[],
+        )
+        self.assertTrue(Coordinator._peer_ports_ready(expired))
+
 
 if __name__ == "__main__":
     unittest.main()

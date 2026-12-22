@@ -5,6 +5,8 @@ All notable changes to TCPeer are documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- Fix `Client._query_observed_endpoint` (`client.py`) dropping ports `7445..7451` during `REGISTER` due to an early `return` inside a `finally:` block, so Linux clients now register all 8 IPv4/IPv6 port-pool mappings instead of falling back to `:7444`.
+- Wait for full 8-port `IPv4-Port-Pool`/`IPv6-Port-Pool` registration before coordinating `PUNCH-READY`/`PUNCH-GO` (with a 15s grace fallback), release `target_key` busy lease on `PUNCH-SUCCESS`, and restore single local-path attempt before public fallback (`coordinator.py`) to speed up mesh connects (e.g. A8+) and avoid falling back to `:7444`.
 - Stop inserting global `tcppeer-open-input` `ACCEPT` rules into host `INPUT` firewall chains and clean up any legacy `tcppeer-open-input` rules (`exit_node.py`), so user firewall blocks are never bypassed.
 - Allow Coordinator to re-coordinate `Simultaneous-Open` when both peers request `PUNCH-READY` >5s after a previous `PUNCH-SUCCESS` on the same coordinator sessions (`coordinator.py`), fixing stuck direct reconnects after data-plane timeouts.
 - Handle `SIGTERM` in `server.py`, `client.py`, and `coordinator.py` and implement `BYE!` -> `BYE-ACK` -> `TCP RST` graceful teardown in `Coordinator` so `systemctl restart` cleanly tears down control and peer connections.

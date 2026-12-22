@@ -113,11 +113,12 @@ class Coordinator:
             tuple[str, str, str], tuple[tuple[float, float], float]
         ] = {}
         self._last_local_punch: dict[
-            tuple[str, str, str], tuple[tuple[float, float], float]
+            tuple[str, str, str], tuple[tuple[float, float], float, int]
         ] = {}
         self._punch_busy_until: dict[tuple[str, str], float] = {}
-        self._pool_cursor: dict[tuple[str, tuple[str, str, str]], int] = {}
+        self._pool_cursor: dict[tuple[str, tuple[str, str, str]], tuple[int, int]] = {}
         self._last_pair_punch_at: dict[tuple[str, tuple[str, str, str]], float] = {}
+        self._recent_peer_ports: dict[tuple[str, tuple[str, str]], dict[int, float]] = {}
         self._deferred_punch_tasks: dict[
             tuple[str, str, str], asyncio.Task[None]
         ] = {}
@@ -518,6 +519,15 @@ class Coordinator:
                 if not peer.registered or target is None or not target.registered:
                     await self.send(peer.writer, "ERROR", Reason="requested peer is unavailable")
                     return
+                if not self._peer_ports_ready(peer) or not self._peer_ports_ready(target):
+                    peer.ready_for.discard(target_id)
+                    target.ready_for.discard(peer.peer_id)
+                    LOG.info(
+                        "Waiting for full port pool registration before punch between %s (v4=%d v6=%d) and %s (v4=%d v6=%d)",
+                        peer.peer_id, len(peer.ipv4_port_pool), len(peer.ipv6_port_pool),
+                        target.peer_id, len(target.ipv4_port_pool), len(target.ipv6_port_pool),
+                    )
+                    return
                 if peer.peer_id not in target.ready_for:
                     await self.send(target.writer, "PEER-INFO", **{
                         "Peer-ID": peer.peer_id,
@@ -537,6 +547,7 @@ class Coordinator:
                     if target is not None:
                         pair = self._pair_key(peer, target)
                         self._active_direct_sessions[pair] = (self._pair_sessions(peer, target), time.monotonic())
+                        self._last_local_punch.pop(pair, None)
                     LOG.info(
                         "Punch succeeded between %s and %s; released busy lease",
                         peer.peer_id, target_id,
@@ -804,23 +815,28 @@ class Coordinator:
             None if both_ipv6 else right.local_ipv4_prefix,
             6 if both_ipv6 else 4,
         )
+        now_mono = time.monotonic()
         previous_local = self._last_local_punch.get(pair)
-        repeated_local_attempt = (
-            previous_local is not None
+        local_attempts = (
+            previous_local[2]
+            if previous_local is not None
             and previous_local[0] == sessions
-            and time.monotonic() - previous_local[1] < 30.0
+            and now_mono - previous_local[1] < 30.0
+            else 0
         )
+        repeated_local_attempt = local_attempts >= 1
         use_local_candidates = local_candidates_available and not repeated_local_attempt
         if use_local_candidates:
             left_address = local_left
             right_address = local_right
             left_port = left.listen_port
             right_port = right.listen_port
+            next_attempt = local_attempts + 1
             LOG.info(
                 "Using local TCP%s candidates for peers %s and %s",
                 6 if both_ipv6 else 4, left.peer_id, right.peer_id,
             )
-            self._last_local_punch[pair] = (sessions, time.monotonic())
+            self._last_local_punch[pair] = (sessions, now_mono, next_attempt)
         elif local_candidates_available:
             LOG.info(
                 "Retrying peers %s and %s with public TCP%s candidates after local path did not establish",
@@ -914,6 +930,19 @@ class Coordinator:
         })
 
     @staticmethod
+    def _peer_ports_ready(peer: RegisteredPeer, *, expected: int = 8, grace_seconds: float = 15.0) -> bool:
+        """Return True once the peer has registered its full port pool (or after grace timeout)."""
+        if (time.monotonic() - getattr(peer, "connected_at", 0.0)) >= grace_seconds:
+            return True
+        needs_v6 = bool(getattr(peer, "local_ipv6", "") or getattr(peer, "ipv6_port_pool", ()))
+        needs_v4 = bool(getattr(peer, "local_ipv4", "") or getattr(peer, "ipv4_port_pool", ()))
+        if needs_v6 and len(peer.ipv6_port_pool) < expected:
+            return False
+        if needs_v4 and len(peer.ipv4_port_pool) < expected:
+            return False
+        return bool(peer.ipv6_port_pool or peer.ipv4_port_pool)
+
+    @staticmethod
     def _parse_port_pool(raw: str | None) -> list[tuple[int, int]]:
         if not raw:
             return []
@@ -958,8 +987,24 @@ class Coordinator:
         now = time.monotonic()
         last_at = self._last_pair_punch_at.get(key, 0.0)
         prev_choice = self._pool_cursor.get(key)
-        left_local, left_pub = secrets.choice(left_pool)
-        right_local, right_pub = secrets.choice(right_pool)
+        recent_ports = getattr(self, "_recent_peer_ports", None)
+        if recent_ports is None:
+            recent_ports = {}
+            self._recent_peer_ports = recent_ports
+        left_peer_key = (family, (getattr(left, "network", pair[0]), getattr(left, "peer_id", pair[1])))
+        right_peer_key = (family, (getattr(right, "network", pair[0]), getattr(right, "peer_id", pair[2])))
+        left_recent = {
+            p: ts for p, ts in recent_ports.get(left_peer_key, {}).items()
+            if now - ts < 35.0
+        }
+        right_recent = {
+            p: ts for p, ts in recent_ports.get(right_peer_key, {}).items()
+            if now - ts < 35.0
+        }
+        left_fresh = [entry for entry in left_pool if entry[0] not in left_recent] or left_pool
+        right_fresh = [entry for entry in right_pool if entry[0] not in right_recent] or right_pool
+        left_local, left_pub = secrets.choice(left_fresh)
+        right_local, right_pub = secrets.choice(right_fresh)
         if (
             prev_choice is not None
             and last_at > 0.0
@@ -969,8 +1014,12 @@ class Coordinator:
             for _ in range(8):
                 if (left_local, right_local) != prev_choice:
                     break
-                left_local, left_pub = secrets.choice(left_pool)
-                right_local, right_pub = secrets.choice(right_pool)
+                left_local, left_pub = secrets.choice(left_fresh)
+                right_local, right_pub = secrets.choice(right_fresh)
+        left_recent[left_local] = now
+        right_recent[right_local] = now
+        recent_ports[left_peer_key] = left_recent
+        recent_ports[right_peer_key] = right_recent
         self._pool_cursor[key] = (left_local, right_local)
         self._last_pair_punch_at[key] = now
         return left_local, right_local, left_pub, right_pub
@@ -1081,7 +1130,7 @@ class Coordinator:
             left_busy = self._punch_busy_until.get(k1, 0.0)
             right_busy = self._punch_busy_until.get(k2, 0.0)
             remaining = max(left_busy, right_busy) - now
-            delay = 0.05 if remaining <= 0 else remaining + 0.05
+            delay = 0.25 if remaining <= 0 else remaining + 0.25
             sessions = self._pair_sessions(left, right)
             task.cancel()
             LOG.info(
