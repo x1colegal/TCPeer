@@ -815,32 +815,15 @@ class Coordinator:
             None if both_ipv6 else right.local_ipv4_prefix,
             6 if both_ipv6 else 4,
         )
-        now_mono = time.monotonic()
-        previous_local = self._last_local_punch.get(pair)
-        local_attempts = (
-            previous_local[2]
-            if previous_local is not None
-            and previous_local[0] == sessions
-            and now_mono - previous_local[1] < 30.0
-            else 0
-        )
-        repeated_local_attempt = local_attempts >= 1
-        use_local_candidates = local_candidates_available and not repeated_local_attempt
+        use_local_candidates = local_candidates_available
         if use_local_candidates:
             left_address = local_left
             right_address = local_right
             left_port = left.listen_port
             right_port = right.listen_port
-            next_attempt = local_attempts + 1
             LOG.info(
                 "Using local TCP%s candidates for peers %s and %s",
                 6 if both_ipv6 else 4, left.peer_id, right.peer_id,
-            )
-            self._last_local_punch[pair] = (sessions, now_mono, next_attempt)
-        elif local_candidates_available:
-            LOG.info(
-                "Retrying peers %s and %s with public TCP%s candidates after local path did not establish",
-                left.peer_id, right.peer_id, 6 if both_ipv6 else 4,
             )
         if not left_address or not right_address or not left_port or not right_port:
             await self.send(left.writer, "ERROR", Reason="no endpoint for the required address family")
@@ -868,7 +851,9 @@ class Coordinator:
             right_port,
             use_local_candidates,
         )
-        left_delay_ms, right_delay_ms = self._simultaneous_open_delays_ms(left, right)
+        left_delay_ms, right_delay_ms = self._simultaneous_open_delays_ms(
+            left, right, use_local_candidates=use_local_candidates,
+        )
         now_ms = int(time.time() * 1000)
         fire_after_ms = max(600, left_delay_ms + 200, right_delay_ms + 200)
         left_extra = self._peer_new_flow_extra_ms(left) if family == "IPv4" and not use_local_candidates else 0
@@ -1055,13 +1040,19 @@ class Coordinator:
     def _simultaneous_open_delays_ms(
         left: RegisteredPeer,
         right: RegisteredPeer,
+        *,
+        use_local_candidates: bool = False,
     ) -> tuple[int, int]:
         """Stagger SYN start so the server/desktop NAT opens before a CGNAT client.
 
         When a CGNAT peer sends its SYN before the residential router opens its
         outbound pinhole, the router replies with RST; CGNATs can taint that
         four-tuple's conntrack entry and drop the retried session seconds later.
+        Local LAN punches bypass NAT/CGNAT and use equal delays on both sides.
         """
+        if use_local_candidates:
+            return (350, 350)
+
         left_is_server = left.role.strip().lower() == "server"
         right_is_server = right.role.strip().lower() == "server"
         if left_is_server != right_is_server:

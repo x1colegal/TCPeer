@@ -2,6 +2,11 @@
 
 All notable changes to TCPeer are documented in this file.
 
+## [Unreleased]
+
+### Changed
+- Coordinator (`coordinator.py`): always keep using local LAN candidates when available instead of falling back to public candidates on retry, and remove the 200ms stagger (`350ms` vs `550ms`) on local punches (`(350, 350)`).
+
 ## [1.0-beta.138] - 2026-12-23
 
 ### Fixed
