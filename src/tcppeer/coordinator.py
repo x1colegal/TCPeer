@@ -116,7 +116,7 @@ class Coordinator:
             tuple[str, str, str], tuple[tuple[float, float], float, int]
         ] = {}
         self._punch_busy_until: dict[tuple[str, str], float] = {}
-        self._pool_cursor: dict[tuple[str, tuple[str, str, str]], tuple[int, int]] = {}
+        self._pool_cursor: dict[tuple[str, tuple[str, str, str]], dict[str, int]] = {}
         self._last_pair_punch_at: dict[tuple[str, tuple[str, str, str]], float] = {}
         self._recent_peer_ports: dict[tuple[str, tuple[str, str]], dict[int, float]] = {}
         self._deferred_punch_tasks: dict[
@@ -969,12 +969,16 @@ class Coordinator:
             left_pool = raw_left_pool or [(left_def_local, default_left_pub)]
             right_pool = raw_right_pool or [(right_def_local, default_right_pub)]
         key = (family, pair)
-        prev_choice = self._pool_cursor.get(key)
-        left_choices = [e for e in left_pool if e[0] != prev_choice[0]] if prev_choice and len(left_pool) > 1 else left_pool
-        right_choices = [e for e in right_pool if e[0] != prev_choice[1]] if prev_choice and len(right_pool) > 1 else right_pool
+        left_id = getattr(left, "peer_id", pair[1])
+        right_id = getattr(right, "peer_id", pair[2])
+        prev_choice = self._pool_cursor.get(key) or {}
+        prev_left = prev_choice.get(left_id)
+        prev_right = prev_choice.get(right_id)
+        left_choices = [e for e in left_pool if e[0] != prev_left] if prev_left is not None and len(left_pool) > 1 else left_pool
+        right_choices = [e for e in right_pool if e[0] != prev_right] if prev_right is not None and len(right_pool) > 1 else right_pool
         left_local, left_pub = secrets.choice(left_choices or left_pool)
         right_local, right_pub = secrets.choice(right_choices or right_pool)
-        self._pool_cursor[key] = (left_local, right_local)
+        self._pool_cursor[key] = {left_id: left_local, right_id: right_local}
         return left_local, right_local, left_pub, right_pub
 
     @staticmethod

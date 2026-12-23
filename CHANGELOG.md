@@ -5,6 +5,7 @@ All notable changes to TCPeer are documented in this file.
 ## [Unreleased]
 
 ### Changed
+- Coordinator (`coordinator.py`): key `_pool_cursor` entries by `peer_id` instead of argument tuple position so reversing `(A, B)` to `(B, A)` still excludes each peer's own previous port.
 - Coordinator (`coordinator.py`): simplify `_select_pool_ports` to pure random selection (`secrets.choice`) while excluding each pair's immediately preceding port on both sides (no 35s cooldown).
 - Coordinator (`coordinator.py`): always keep using local LAN candidates when available instead of falling back to public candidates on retry, and remove the 200ms stagger (`350ms` vs `550ms`) on local punches (`(350, 350)`).
 

@@ -432,6 +432,27 @@ class CoordinatorPoolRandomizationTests(unittest.TestCase):
         }
         self.assertGreater(len(wan_choices), 1)
 
+    def test_select_pool_ports_excludes_previous_port_per_peer_id_when_order_flips(self) -> None:
+        coord = object.__new__(Coordinator)
+        coord._pool_cursor = {}
+        peer_a = SimpleNamespace(
+            peer_id="a",
+            listen_port=7444,
+            ipv4_port_pool=[],
+            ipv6_port_pool=[(7444, 10000), (7445, 10001)],
+        )
+        peer_b = SimpleNamespace(
+            peer_id="b",
+            listen_port=7444,
+            ipv4_port_pool=[],
+            ipv6_port_pool=[(7444, 20000), (7445, 20001)],
+        )
+        a1, b1, _, _ = coord._select_pool_ports("IPv6", ("legal", "a", "b"), peer_a, peer_b, 7444, 7444, True)
+        # Flip argument order: (B, A)
+        b2, a2, _, _ = coord._select_pool_ports("IPv6", ("legal", "a", "b"), peer_b, peer_a, 7444, 7444, True)
+        self.assertNotEqual(a2, a1)
+        self.assertNotEqual(b2, b1)
+
 
 class CliSettingsTests(unittest.TestCase):
     def test_apply_toml_settings_updates_prefix_and_booleans(self) -> None:
