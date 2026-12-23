@@ -969,44 +969,12 @@ class Coordinator:
             left_pool = raw_left_pool or [(left_def_local, default_left_pub)]
             right_pool = raw_right_pool or [(right_def_local, default_right_pub)]
         key = (family, pair)
-        now = time.monotonic()
-        last_at = self._last_pair_punch_at.get(key, 0.0)
         prev_choice = self._pool_cursor.get(key)
-        recent_ports = getattr(self, "_recent_peer_ports", None)
-        if recent_ports is None:
-            recent_ports = {}
-            self._recent_peer_ports = recent_ports
-        left_peer_key = (family, (getattr(left, "network", pair[0]), getattr(left, "peer_id", pair[1])))
-        right_peer_key = (family, (getattr(right, "network", pair[0]), getattr(right, "peer_id", pair[2])))
-        left_recent = {
-            p: ts for p, ts in recent_ports.get(left_peer_key, {}).items()
-            if now - ts < 35.0
-        }
-        right_recent = {
-            p: ts for p, ts in recent_ports.get(right_peer_key, {}).items()
-            if now - ts < 35.0
-        }
-        left_fresh = [entry for entry in left_pool if entry[0] not in left_recent] or left_pool
-        right_fresh = [entry for entry in right_pool if entry[0] not in right_recent] or right_pool
-        left_local, left_pub = secrets.choice(left_fresh)
-        right_local, right_pub = secrets.choice(right_fresh)
-        if (
-            prev_choice is not None
-            and last_at > 0.0
-            and (now - last_at) < 35.0
-            and (len(left_pool) > 1 or len(right_pool) > 1)
-        ):
-            for _ in range(8):
-                if (left_local, right_local) != prev_choice:
-                    break
-                left_local, left_pub = secrets.choice(left_fresh)
-                right_local, right_pub = secrets.choice(right_fresh)
-        left_recent[left_local] = now
-        right_recent[right_local] = now
-        recent_ports[left_peer_key] = left_recent
-        recent_ports[right_peer_key] = right_recent
+        left_choices = [e for e in left_pool if e[0] != prev_choice[0]] if prev_choice and len(left_pool) > 1 else left_pool
+        right_choices = [e for e in right_pool if e[0] != prev_choice[1]] if prev_choice and len(right_pool) > 1 else right_pool
+        left_local, left_pub = secrets.choice(left_choices or left_pool)
+        right_local, right_pub = secrets.choice(right_choices or right_pool)
         self._pool_cursor[key] = (left_local, right_local)
-        self._last_pair_punch_at[key] = now
         return left_local, right_local, left_pub, right_pub
 
     @staticmethod
