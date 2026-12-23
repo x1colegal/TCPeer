@@ -1075,22 +1075,29 @@ class TcpPeerVpnService : VpnService() {
                     delay(15_000)
                 }
             }
-            val coordinatorControlJob = launch(Dispatchers.IO) {
-                val devices = mutableListOf<NetworkDevice>()
-                var listInProgress = false
-                var listRequestedAt = 0L
-
-                while (true) {
-                    if (!listInProgress) {
+            val listInProgress = java.util.concurrent.atomic.AtomicBoolean(false)
+            val listRequestedAt = java.util.concurrent.atomic.AtomicLong(0L)
+            val devices = java.util.Collections.synchronizedList(mutableListOf<NetworkDevice>())
+            val coordinatorListRefreshJob = launch(Dispatchers.IO) {
+                while (isActive) {
+                    if (!listInProgress.get()) {
                         devices.clear()
-                        listInProgress = true
-                        listRequestedAt = android.os.SystemClock.elapsedRealtime()
-                        writeCoordinatorControl(
-                            controlOutput,
-                            ControlMessage("PEER-INFO", mapOf("Action" to "List")),
-                        )
+                        listInProgress.set(true)
+                        listRequestedAt.set(android.os.SystemClock.elapsedRealtime())
+                        try {
+                            writeCoordinatorControl(
+                                controlOutput,
+                                ControlMessage("PEER-INFO", mapOf("Action" to "List")),
+                            )
+                        } catch (_: Throwable) {
+                            break
+                        }
                     }
-
+                    delay(DEVICE_REFRESH_INTERVAL_MS)
+                }
+            }
+            val coordinatorControlJob = launch(Dispatchers.IO) {
+                while (true) {
                     try {
                         coordinator.soTimeout = DEVICE_REFRESH_INTERVAL_MS.toInt()
                         val message = TcpPeerProtocol.readControl(controlInput)
@@ -1167,17 +1174,17 @@ class TcpPeerVpnService : VpnService() {
                                 }
 
                                 "List-End" -> {
+                                    val snapshot = synchronized(devices) { devices.toList() }
                                     TcpPeerRuntime.update { state ->
                                         state.copy(
-                                            devices = devices.sortedWith(
+                                            devices = snapshot.sortedWith(
                                                 compareByDescending<NetworkDevice> { it.online }
                                                     .thenBy { it.displayName.lowercase() },
                                             ),
                                         )
                                     }
-                                    listInProgress = false
-                                    listRequestedAt = 0L
-                                    delay(DEVICE_REFRESH_INTERVAL_MS)
+                                    listInProgress.set(false)
+                                    listRequestedAt.set(0L)
                                 }
 
                                 "Punch-Request" -> {
@@ -1286,19 +1293,20 @@ class TcpPeerVpnService : VpnService() {
                             ControlMessage("PING"),
                         )
                         if (
-                            listInProgress &&
-                            android.os.SystemClock.elapsedRealtime() - listRequestedAt >=
+                            listInProgress.get() &&
+                            android.os.SystemClock.elapsedRealtime() - listRequestedAt.get() >=
                                 COORDINATOR_LIST_STALE_MS
                         ) {
                             Log.w(TAG, "Coordinator peer list did not finish; requesting a fresh snapshot")
-                            listInProgress = false
-                            listRequestedAt = 0L
+                            listInProgress.set(false)
+                            listRequestedAt.set(0L)
                             devices.clear()
                         }
                     }
                 }
             }
             coordinatorControlJob.invokeOnCompletion { error ->
+                coordinatorListRefreshJob.cancel()
                 byeAckSignals.remove("coordinator")?.complete(Unit)
                 if (error != null && error !is CancellationException) {
                     // java.io blocking reads do not observe coroutine

@@ -2,6 +2,11 @@
 
 All notable changes to TCPeer are documented in this file.
 
+## [1.0-beta.138] - 2026-12-23
+
+### Fixed
+- Move periodic `PEER-INFO List` refresh out of `coordinatorControlJob`'s read loop into its own coroutine (`TcpPeerVpnService.kt`) so `delay(DEVICE_REFRESH_INTERVAL_MS)` never pauses reading `PUNCH-GO`, `PING`, `PONG`, `BYE!`, or `Punch-Request` for 5s.
+
 ## [Unreleased]
 
 ### Fixed
