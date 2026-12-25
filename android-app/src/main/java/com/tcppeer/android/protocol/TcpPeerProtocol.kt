@@ -25,7 +25,7 @@ data class ControlMessage(
     }?.value
 
     fun encode(): ByteArray {
-        require(command.matches(Regex("[A-Z][A-Z0-9-]*[?!]?"))) { "Invalid control command" }
+        require(command.matches(Regex("[A-Za-z][A-Za-z0-9-]*[?!]?"))) { "Invalid control command" }
         val text = buildString {
             append(CONTROL_PROTOCOL).append(' ').append(command).append("\r\n")
             fields.forEach { (name, value) ->

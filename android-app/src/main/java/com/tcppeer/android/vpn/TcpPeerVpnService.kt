@@ -645,12 +645,35 @@ class TcpPeerVpnService : VpnService() {
         fun formatPortPool(pool: List<Pair<Int, Int>>): String =
             synchronized(pool) { pool.joinToString(",") { "${it.first}:${it.second}" } }
 
+        fun unstableIpv6Addresses(): Set<ByteArray> {
+            val unstable = mutableListOf<ByteArray>()
+            runCatching {
+                val file = java.io.File("/proc/net/if_inet6")
+                if (!file.canRead()) return@runCatching
+                file.forEachLine { line ->
+                    val parts = line.trim().split(Regex("\\s+"))
+                    if (parts.size != 6) return@forEachLine
+                    val rawHex = parts[0]
+                    val flags = parts[4].toIntOrNull(16) ?: return@forEachLine
+                    // Exclude temporary (0x01), DAD-failed (0x08), deprecated (0x20), tentative (0x40)
+                    if ((flags and 0x69) != 0 && rawHex.length == 32) {
+                        val bytes = ByteArray(16) { i ->
+                            rawHex.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+                        }
+                        unstable.add(bytes)
+                    }
+                }
+            }
+            return unstable.toSet()
+        }
+
         fun discoverSecondarySystemAddresses(
             primaryIpv4: String,
             primaryIpv6: String,
         ): Pair<List<String>, List<String>> {
             val secIpv4 = linkedSetOf<String>()
             val secIpv6 = linkedSetOf<String>()
+            val unstableV6 = unstableIpv6Addresses()
             runCatching {
                 val interfaces = java.net.NetworkInterface.getNetworkInterfaces()?.toList()
                     ?: return emptyList<String>() to emptyList()
@@ -676,6 +699,7 @@ class TcpPeerVpnService : VpnService() {
                         val host = addr.hostAddress?.substringBefore('%') ?: continue
                         if (host.isBlank()) continue
                         if (addr is Inet6Address) {
+                            if (unstableV6.any { it.contentEquals(addr.address) }) continue
                             if (iface.name !in primaryV6Ifaces && host != primaryIpv6) secIpv6.add(host)
                         } else if (addr is Inet4Address) {
                             if (iface.name !in primaryV4Ifaces && host != primaryIpv4) secIpv4.add(host)
@@ -688,6 +712,9 @@ class TcpPeerVpnService : VpnService() {
 
         var advertisedSecondaryIpv4: Set<String> = emptySet()
         var advertisedSecondaryIpv6: Set<String> = emptySet()
+        var advertisedLocalIpv4: String = ""
+        var advertisedLocalIpv6: String = ""
+        var advertisedLocalIpv4Prefix: String = ""
 
         fun buildRegisterMessage(): ControlMessage {
             advertisedIpv4 = endpointIpv4?.address.orEmpty()
@@ -720,6 +747,9 @@ class TcpPeerVpnService : VpnService() {
             }
             activeLocalIpv4 = localIpv4Address?.hostAddress
             activeLocalIpv6 = localIpv6Address?.hostAddress?.substringBefore('%')
+            advertisedLocalIpv4 = localIpv4Primary
+            advertisedLocalIpv6 = localIpv6Primary
+            advertisedLocalIpv4Prefix = TransportPolicy.prefixLength(localIpv4Address)?.toString() ?: ""
             return ControlMessage("REGISTER", linkedMapOf(
                 "Peer-ID" to config.peerId,
                 "Device-Name" to config.deviceName,
@@ -752,7 +782,13 @@ class TcpPeerVpnService : VpnService() {
             val removeV4 = advertisedSecondaryIpv4 - currentSecV4
             val addV6 = currentSecV6 - advertisedSecondaryIpv6
             val removeV6 = advertisedSecondaryIpv6 - currentSecV6
-            if (addV4.isEmpty() && removeV4.isEmpty() && addV6.isEmpty() && removeV6.isEmpty()) {
+            val curLocalV4 = activeLocalIpv4.orEmpty()
+            val curLocalV6 = activeLocalIpv6.orEmpty()
+            val localV4Changed = curLocalV4 != advertisedLocalIpv4
+            val localV6Changed = curLocalV6 != advertisedLocalIpv6
+            if (addV4.isEmpty() && removeV4.isEmpty() && addV6.isEmpty() && removeV6.isEmpty() &&
+                !localV4Changed && !localV6Changed
+            ) {
                 return
             }
             val fields = linkedMapOf<String, String>()
@@ -760,15 +796,31 @@ class TcpPeerVpnService : VpnService() {
             if (removeV4.isNotEmpty()) fields["Remove-IPv4"] = removeV4.joinToString(",")
             if (addV6.isNotEmpty()) fields["Add-IPv6"] = addV6.joinToString(",")
             if (removeV6.isNotEmpty()) fields["Remove-IPv6"] = removeV6.joinToString(",")
-            writeCoordinatorControl(controlOutput, ControlMessage("UPDATE-UNDERLAY-IPS", fields))
+            if (localV4Changed) {
+                fields["Local-IPv4"] = curLocalV4
+                if (curLocalV4.isNotBlank()) {
+                    val curPrefix = localIpv4.firstOrNull { it.hostAddress == curLocalV4 }
+                        ?.let { TransportPolicy.prefixLength(it)?.toString() }
+                        .orEmpty()
+                    if (curPrefix.isNotBlank()) fields["Local-IPv4-Prefix"] = curPrefix
+                }
+            }
+            if (localV6Changed) {
+                fields["Local-IPv6"] = curLocalV6
+            }
+            writeCoordinatorControl(controlOutput, ControlMessage("UPDATE-UNDERLAY-IPs", fields))
             advertisedSecondaryIpv4 = currentSecV4
             advertisedSecondaryIpv6 = currentSecV6
+            advertisedLocalIpv4 = curLocalV4
+            advertisedLocalIpv6 = curLocalV6
             Log.i(
                 TAG,
-                "Sent UPDATE-UNDERLAY-IPS +v4=${addV4.joinToString(",").ifEmpty { "-" }} " +
+                "Sent UPDATE-UNDERLAY-IPs +v4=${addV4.joinToString(",").ifEmpty { "-" }} " +
                     "-v4=${removeV4.joinToString(",").ifEmpty { "-" }} " +
                     "+v6=${addV6.joinToString(",").ifEmpty { "-" }} " +
-                    "-v6=${removeV6.joinToString(",").ifEmpty { "-" }}"
+                    "-v6=${removeV6.joinToString(",").ifEmpty { "-" }} " +
+                    "lv4=${if (localV4Changed) curLocalV4.ifEmpty { "-" } else "-"} " +
+                    "lv6=${if (localV6Changed) curLocalV6.ifEmpty { "-" } else "-"}"
             )
         }
 

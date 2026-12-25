@@ -445,6 +445,8 @@ class Server:
         self._multicast_dedup = PdMulticastDeduper()
         self._advertised_secondary_ipv4: set[str] = set()
         self._advertised_secondary_ipv6: set[str] = set()
+        self._advertised_local_ipv4: str = ""
+        self._advertised_local_ipv6: str = ""
 
     def _registration_role(self) -> str:
         return "Exit-Node"
@@ -465,6 +467,8 @@ class Server:
         sec_v6 = [a for a in sec_v6_raw if a != local_v6 and a != primary_v6]
         self._advertised_secondary_ipv4 = set(sec_v4)
         self._advertised_secondary_ipv6 = set(sec_v6)
+        self._advertised_local_ipv4 = local_v4
+        self._advertised_local_ipv6 = local_v6 if primary_v6 else ""
         ipv4_list = ([primary_v4] if primary_v4 else []) + sec_v4
         ipv6_list = ([primary_v6] if primary_v6 else []) + sec_v6
         return ",".join(ipv4_list), ",".join(ipv6_list)
@@ -486,7 +490,11 @@ class Server:
         remove_v4 = sorted(prev_v4 - current_v4)
         add_v6 = sorted(current_v6 - prev_v6)
         remove_v6 = sorted(prev_v6 - current_v6)
-        if not (add_v4 or remove_v4 or add_v6 or remove_v6):
+        effective_local_v4 = local_v4
+        effective_local_v6 = local_v6 if primary_v6 else ""
+        local_v4_changed = effective_local_v4 != getattr(self, "_advertised_local_ipv4", "")
+        local_v6_changed = effective_local_v6 != getattr(self, "_advertised_local_ipv6", "")
+        if not (add_v4 or remove_v4 or add_v6 or remove_v6 or local_v4_changed or local_v6_changed):
             return
         fields: dict[str, str] = {}
         if add_v4:
@@ -497,16 +505,26 @@ class Server:
             fields["Add-IPv6"] = ",".join(add_v6)
         if remove_v6:
             fields["Remove-IPv6"] = ",".join(remove_v6)
-        writer.write(ControlMessage("UPDATE-UNDERLAY-IPS", fields).encode())
+        if local_v4_changed:
+            fields["Local-IPv4"] = effective_local_v4
+            if effective_local_v4:
+                fields["Local-IPv4-Prefix"] = str(discover_ipv4_prefix(effective_local_v4) or "")
+        if local_v6_changed:
+            fields["Local-IPv6"] = effective_local_v6
+        writer.write(ControlMessage("UPDATE-UNDERLAY-IPs", fields).encode())
         await writer.drain()
         self._advertised_secondary_ipv4 = current_v4
         self._advertised_secondary_ipv6 = current_v6
+        self._advertised_local_ipv4 = effective_local_v4
+        self._advertised_local_ipv6 = effective_local_v6
         LOG.info(
-            "Sent UPDATE-UNDERLAY-IPS +v4=%s -v4=%s +v6=%s -v6=%s",
+            "Sent UPDATE-UNDERLAY-IPs +v4=%s -v4=%s +v6=%s -v6=%s lv4=%s lv6=%s",
             ",".join(add_v4) or "-",
             ",".join(remove_v4) or "-",
             ",".join(add_v6) or "-",
             ",".join(remove_v6) or "-",
+            effective_local_v4 if local_v4_changed else "-",
+            effective_local_v6 if local_v6_changed else "-",
         )
 
     def _configure_tunnel(self) -> None:

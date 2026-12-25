@@ -119,6 +119,7 @@ class Coordinator:
         ] = {}
         self._punch_busy_until: dict[tuple[str, str], float] = {}
         self._pool_cursor: dict[tuple[str, tuple[str, str, str]], dict[str, int]] = {}
+        self._pair_candidate_cursor: dict[tuple[str, str, str], int] = {}
         self._last_pair_punch_at: dict[tuple[str, tuple[str, str, str]], float] = {}
         self._recent_peer_ports: dict[tuple[str, tuple[str, str]], dict[int, float]] = {}
         self._deferred_punch_tasks: dict[
@@ -484,7 +485,7 @@ class Coordinator:
             known.last_seen = int(time.time())
             self._persist(known)
             await self.send(peer.writer, "ENDPOINT-INFO", Address=peer.observed_address, Port=str(peer.observed_port))
-        elif message.command == "UPDATE-UNDERLAY-IPS":
+        elif message.command.upper() == "UPDATE-UNDERLAY-IPS":
             remove_v4 = {e.strip() for e in (message.get("Remove-IPv4") or "").split(",") if e.strip()}
             add_v4 = [e.strip() for e in (message.get("Add-IPv4") or "").split(",") if e.strip()]
             remove_v6 = {
@@ -514,13 +515,38 @@ class Coordinator:
                 for addr in add_v6:
                     if addr != peer.declared_ipv6 and addr not in peer.secondary_ipv6 and is_usable_ipv6(addr):
                         peer.secondary_ipv6.append(addr)
+            new_local_v4 = message.get("Local-IPv4")
+            if new_local_v4 is not None:
+                new_local_v4 = new_local_v4.strip()
+                if not new_local_v4:
+                    peer.local_ipv4 = None
+                    peer.local_ipv4_prefix = None
+                else:
+                    try:
+                        parsed_lv4 = ipaddress.IPv4Address(new_local_v4)
+                        if not parsed_lv4.is_loopback and not parsed_lv4.is_link_local and not parsed_lv4.is_unspecified:
+                            peer.local_ipv4 = new_local_v4
+                            prefix_raw = message.get("Local-IPv4-Prefix")
+                            if prefix_raw is not None:
+                                peer.local_ipv4_prefix = self._parse_ipv4_prefix(prefix_raw)
+                    except ipaddress.AddressValueError:
+                        pass
+            new_local_v6 = message.get("Local-IPv6")
+            if new_local_v6 is not None:
+                new_local_v6 = new_local_v6.strip().split("%", 1)[0]
+                if not new_local_v6:
+                    peer.local_ipv6 = None
+                elif is_usable_ipv6(new_local_v6):
+                    peer.local_ipv6 = new_local_v6
             LOG.info(
-                "Peer %s updated underlay IPs: +v4=%s -v4=%s +v6=%s -v6=%s (sec_v4=%s sec_v6=%s)",
+                "Peer %s updated underlay IPs: +v4=%s -v4=%s +v6=%s -v6=%s lv4=%s lv6=%s (sec_v4=%s sec_v6=%s)",
                 peer.peer_id,
                 ",".join(add_v4) or "-",
                 ",".join(sorted(remove_v4)) or "-",
                 ",".join(add_v6) or "-",
                 ",".join(sorted(remove_v6)) or "-",
+                peer.local_ipv4 or "-",
+                peer.local_ipv6 or "-",
                 ",".join(peer.secondary_ipv4) or "-",
                 ",".join(peer.secondary_ipv6) or "-",
             )
@@ -614,6 +640,7 @@ class Coordinator:
                         pair = self._pair_key(peer, target)
                         self._active_direct_sessions[pair] = (self._pair_sessions(peer, target), time.monotonic())
                         self._last_local_punch.pop(pair, None)
+                        self._pair_candidate_cursor.pop(pair, None)
                     LOG.info(
                         "Punch succeeded between %s and %s; released busy lease",
                         peer.peer_id, target_id,
@@ -846,7 +873,8 @@ class Coordinator:
         # sockets reached the coordinator through different address families.
         # Requiring identical observed control endpoints here incorrectly sent
         # same-LAN peers through their NAPT66 mappings, which may not hairpin.
-        local_ipv6_pair = self._resolve_local_ipv6_pair(left, right)
+        attempt_index = self._pair_candidate_cursor.get(pair, 0)
+        local_ipv6_pair = self._resolve_local_ipv6_pair(left, right, attempt_index=attempt_index)
         local_ipv6_path = local_ipv6_pair is not None
         both_ipv6 = (
             is_usable_ipv6(left.declared_ipv6) and is_usable_ipv6(right.declared_ipv6)
@@ -860,8 +888,12 @@ class Coordinator:
                 self._persist(known)
         left_observed_version = ipaddress.ip_address(left.observed_address).version
         right_observed_version = ipaddress.ip_address(right.observed_address).version
-        left_address = left.observed_address if left_observed_version == (6 if both_ipv6 else 4) else (left.declared_ipv6 if both_ipv6 else left.declared_ipv4)
-        right_address = right.observed_address if right_observed_version == (6 if both_ipv6 else 4) else (right.declared_ipv6 if both_ipv6 else right.declared_ipv4)
+        if both_ipv6:
+            left_address = left.declared_ipv6 if is_usable_ipv6(left.declared_ipv6) else (left.observed_address if left_observed_version == 6 else None)
+            right_address = right.declared_ipv6 if is_usable_ipv6(right.declared_ipv6) else (right.observed_address if right_observed_version == 6 else None)
+        else:
+            left_address = left.observed_address if left_observed_version == 4 else left.declared_ipv4
+            right_address = right.observed_address if right_observed_version == 4 else right.declared_ipv4
         # Both families always use TCP hole punching. The mapped port discovered
         # from the direct local port is therefore preferred even for IPv6; a
         # globally reachable address does not select a non-punching fast path.
@@ -875,7 +907,7 @@ class Coordinator:
             local_left, local_right = local_ipv6_pair if local_ipv6_pair is not None else (None, None)
             local_candidates_available = local_ipv6_pair is not None
         else:
-            local_ipv4_pair = self._resolve_local_ipv4_pair(left, right)
+            local_ipv4_pair = self._resolve_local_ipv4_pair(left, right, attempt_index=attempt_index)
             if local_ipv4_pair is not None:
                 local_left, local_right = local_ipv4_pair
                 local_candidates_available = True
@@ -889,9 +921,11 @@ class Coordinator:
             right_address = local_right
             left_port = left.listen_port
             right_port = right.listen_port
+            self._pair_candidate_cursor[pair] = attempt_index + 1
             LOG.info(
-                "Using local TCP%s candidates for peers %s and %s",
-                6 if both_ipv6 else 4, left.peer_id, right.peer_id,
+                "Using local TCP%s candidates for peers %s and %s (idx=%d: %s <-> %s)",
+                6 if both_ipv6 else 4, left.peer_id, right.peer_id, attempt_index,
+                left_address, right_address,
             )
         if not left_address or not right_address or not left_port or not right_port:
             await self.send(left.writer, "ERROR", Reason="no endpoint for the required address family")
@@ -1203,17 +1237,12 @@ class Coordinator:
         )
 
     @classmethod
-    def _resolve_local_ipv6_pair(
+    def _local_ipv6_candidates(
         cls,
         left: RegisteredPeer,
         right: RegisteredPeer,
-    ) -> tuple[str, str] | None:
-        """Pick matching local IPv6 addresses, preferring secondary interface IPs.
-
-        Extra addresses advertised via comma-separated IPv6 in REGISTER (e.g.
-        mobile hotspot ap_br_swlan0) are preferred over primary when they share
-        the same /64 prefix as the peer's address.
-        """
+    ) -> list[tuple[str, str]]:
+        """Return matching local IPv6 candidate pairs, preferring primary first."""
         left_prims: list[str] = []
         for cand in (left.local_ipv6, getattr(left, "declared_ipv6", None)):
             if is_usable_ipv6(cand) and cand not in left_prims:
@@ -1224,52 +1253,78 @@ class Coordinator:
                 right_prims.append(cand)
         left_sec = [a for a in getattr(left, "secondary_ipv6", ()) if is_usable_ipv6(a)]
         right_sec = [a for a in getattr(right, "secondary_ipv6", ()) if is_usable_ipv6(a)]
-        for ls in left_sec:
-            for rs in right_sec:
-                if cls._same_local_network(ls, rs, 6):
-                    return ls, rs
-        for ls in left_sec:
-            for rp in right_prims:
-                if cls._same_local_network(ls, rp, 6):
-                    return ls, rp
-        for lp in left_prims:
-            for rs in right_sec:
-                if cls._same_local_network(lp, rs, 6):
-                    return lp, rs
-        for lp in left_prims:
-            for rp in right_prims:
-                if cls._same_local_network(lp, rp, 6):
-                    return lp, rp
-        return None
+        candidates: list[tuple[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for l_group, r_group in (
+            (left_prims, right_prims),
+            (left_prims, right_sec),
+            (left_sec, right_prims),
+            (left_sec, right_sec),
+        ):
+            for la in l_group:
+                for ra in r_group:
+                    pair = (la, ra)
+                    if pair not in seen and cls._same_local_network(la, ra, 6):
+                        seen.add(pair)
+                        candidates.append(pair)
+        return candidates
+
+    @classmethod
+    def _resolve_local_ipv6_pair(
+        cls,
+        left: RegisteredPeer,
+        right: RegisteredPeer,
+        attempt_index: int = 0,
+    ) -> tuple[str, str] | None:
+        """Pick matching local IPv6 addresses, preferring primary first and rotating on failure."""
+        candidates = cls._local_ipv6_candidates(left, right)
+        if not candidates:
+            return None
+        return candidates[attempt_index % len(candidates)]
+
+    @classmethod
+    def _local_ipv4_candidates(
+        cls,
+        left: RegisteredPeer,
+        right: RegisteredPeer,
+    ) -> list[tuple[str, str]]:
+        """Return matching local IPv4 candidate pairs, preferring primary first."""
+        left_prim = left.local_ipv4
+        right_prim = right.local_ipv4
+        left_prefix = left.local_ipv4_prefix
+        right_prefix = right.local_ipv4_prefix
+        left_prims = [left_prim] if left_prim else []
+        right_prims = [right_prim] if right_prim else []
+        left_sec = list(getattr(left, "secondary_ipv4", ()))
+        right_sec = list(getattr(right, "secondary_ipv4", ()))
+        candidates: list[tuple[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for l_group, r_group in (
+            (left_prims, right_prims),
+            (left_prims, right_sec),
+            (left_sec, right_prims),
+            (left_sec, right_sec),
+        ):
+            for la in l_group:
+                for ra in r_group:
+                    pair = (la, ra)
+                    if pair not in seen and cls._can_use_local_candidates(la, left_prefix, ra, right_prefix, 4):
+                        seen.add(pair)
+                        candidates.append(pair)
+        return candidates
 
     @classmethod
     def _resolve_local_ipv4_pair(
         cls,
         left: RegisteredPeer,
         right: RegisteredPeer,
+        attempt_index: int = 0,
     ) -> tuple[str, str] | None:
-        """Pick matching local IPv4 addresses, preferring secondary interface IPs."""
-        left_prim = left.local_ipv4
-        right_prim = right.local_ipv4
-        left_prefix = left.local_ipv4_prefix
-        right_prefix = right.local_ipv4_prefix
-        left_sec = list(getattr(left, "secondary_ipv4", ()))
-        right_sec = list(getattr(right, "secondary_ipv4", ()))
-        for ls in left_sec:
-            for rs in right_sec:
-                if cls._can_use_local_candidates(ls, left_prefix, rs, right_prefix, 4):
-                    return ls, rs
-        if right_prim:
-            for ls in left_sec:
-                if cls._can_use_local_candidates(ls, left_prefix, right_prim, right_prefix, 4):
-                    return ls, right_prim
-        if left_prim:
-            for rs in right_sec:
-                if cls._can_use_local_candidates(left_prim, left_prefix, rs, right_prefix, 4):
-                    return left_prim, rs
-        if left_prim and right_prim and cls._can_use_local_candidates(left_prim, left_prefix, right_prim, right_prefix, 4):
-            return left_prim, right_prim
-        return None
+        """Pick matching local IPv4 addresses, preferring primary first and rotating on failure."""
+        candidates = cls._local_ipv4_candidates(left, right)
+        if not candidates:
+            return None
+        return candidates[attempt_index % len(candidates)]
 
     @classmethod
     def _can_use_local_candidates(

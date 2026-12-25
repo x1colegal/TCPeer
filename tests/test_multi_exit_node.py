@@ -462,12 +462,21 @@ class CoordinatorPoolRandomizationTests(unittest.TestCase):
             local_ipv6="2804:18:196e:18d7:36be:ff:fe8f:cdb9",
             secondary_ipv6=[],
         )
+        # Primary-first on attempt 0; rotates to secondary hotspot address on attempt 1
         self.assertEqual(
-            Coordinator._resolve_local_ipv6_pair(hotspot, client),
+            Coordinator._resolve_local_ipv6_pair(hotspot, client, attempt_index=0),
+            ("2804:18:196e:18d7:18f4:3b26:b9b9:8936", "2804:18:196e:18d7:36be:ff:fe8f:cdb9"),
+        )
+        self.assertEqual(
+            Coordinator._resolve_local_ipv6_pair(hotspot, client, attempt_index=1),
             ("2804:18:196e:18d7::56", "2804:18:196e:18d7:36be:ff:fe8f:cdb9"),
         )
         self.assertEqual(
-            Coordinator._resolve_local_ipv6_pair(client, hotspot),
+            Coordinator._resolve_local_ipv6_pair(client, hotspot, attempt_index=0),
+            ("2804:18:196e:18d7:36be:ff:fe8f:cdb9", "2804:18:196e:18d7:18f4:3b26:b9b9:8936"),
+        )
+        self.assertEqual(
+            Coordinator._resolve_local_ipv6_pair(client, hotspot, attempt_index=1),
             ("2804:18:196e:18d7:36be:ff:fe8f:cdb9", "2804:18:196e:18d7::56"),
         )
 
@@ -883,7 +892,7 @@ class Dhcpv6PdAndUnassignedDropTests(unittest.TestCase):
 
         # Replace ::2b with ::73, add hotspot IPv4, ignore primary/loopback/invalid
         msg = ControlMessage(
-            "UPDATE-UNDERLAY-IPS",
+            "UPDATE-UNDERLAY-IPs",
             {
                 "Add-IPv4": "10.198.169.170,192.0.0.4,127.0.0.1,not-an-ip",
                 "Remove-IPv4": "10.0.0.1",
@@ -896,10 +905,20 @@ class Dhcpv6PdAndUnassignedDropTests(unittest.TestCase):
         self.assertEqual(peer.secondary_ipv6, ["2804:18:112d:5904::73"])
 
         # Re-adding the same IP does not duplicate it
-        asyncio.run(coordinator.handle_message(peer, ControlMessage("UPDATE-UNDERLAY-IPS", {"Add-IPv6": "2804:18:112d:5904::73"})))
+        asyncio.run(coordinator.handle_message(peer, ControlMessage("UPDATE-UNDERLAY-IPs", {"Add-IPv6": "2804:18:112d:5904::73"})))
         self.assertEqual(peer.secondary_ipv6, ["2804:18:112d:5904::73"])
 
-        # _resolve_local_ipv6_pair now picks ::73 for hotspot peer
+        # Updating Local-IPv4 / Local-IPv6 directly
+        asyncio.run(coordinator.handle_message(peer, ControlMessage("UPDATE-UNDERLAY-IPs", {
+            "Local-IPv4": "192.168.15.44",
+            "Local-IPv4-Prefix": "24",
+            "Local-IPv6": "2804:7f6:a703:cef4:9ad7:42ff:fe16:8108",
+        })))
+        self.assertEqual(peer.local_ipv4, "192.168.15.44")
+        self.assertEqual(peer.local_ipv4_prefix, 24)
+        self.assertEqual(peer.local_ipv6, "2804:7f6:a703:cef4:9ad7:42ff:fe16:8108")
+
+        # _resolve_local_ipv6_pair prefers primary on attempt 0 and rotates to ::73 on attempt 1
         tablet = RegisteredPeer(
             peer_id="android-tablet",
             network="legal",
@@ -910,7 +929,11 @@ class Dhcpv6PdAndUnassignedDropTests(unittest.TestCase):
             local_ipv6="2804:18:112d:5904:36be:ff:fe8f:cdb9",
         )
         self.assertEqual(
-            Coordinator._resolve_local_ipv6_pair(peer, tablet),
+            Coordinator._resolve_local_ipv6_pair(peer, tablet, attempt_index=0),
+            ("2804:18:112d:5904:18f4:56e5:38cf:72fe", "2804:18:112d:5904:36be:ff:fe8f:cdb9"),
+        )
+        self.assertEqual(
+            Coordinator._resolve_local_ipv6_pair(peer, tablet, attempt_index=1),
             ("2804:18:112d:5904::73", "2804:18:112d:5904:36be:ff:fe8f:cdb9"),
         )
 
@@ -936,7 +959,7 @@ class Dhcpv6PdAndUnassignedDropTests(unittest.TestCase):
             asyncio.run(server._send_underlay_ip_delta_if_changed(writer))
 
         payload = bytes(written).decode()
-        self.assertIn("TPCP/2 UPDATE-UNDERLAY-IPS\r\n", payload)
+        self.assertIn("TPCP/2 UPDATE-UNDERLAY-IPs\r\n", payload)
         self.assertIn("Add-IPv4: 10.198.169.170\r\n", payload)
         self.assertIn("Remove-IPv4: 10.0.0.1\r\n", payload)
         self.assertIn("Add-IPv6: 2804:18:112d:5904::73\r\n", payload)

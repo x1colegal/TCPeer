@@ -36,8 +36,8 @@ class ControlMessage:
     fields: Mapping[str, str]
 
     def encode(self) -> bytes:
-        command = self.command.upper()
-        if command not in COMMANDS:
+        command = self.command
+        if command.upper() not in COMMANDS:
             raise ProtocolError(f"unknown command: {command}")
         lines = [f"{PROTOCOL} {command}"]
         for name, value in self.fields.items():
@@ -77,8 +77,8 @@ def parse_control(block: bytes) -> ControlMessage:
     parts = lines[0].split(" ", 1)
     if len(parts) != 2 or parts[0] != PROTOCOL:
         raise ProtocolError("invalid protocol header")
-    command = parts[1].upper()
-    if command not in COMMANDS:
+    command = parts[1]
+    if command.upper() not in COMMANDS:
         raise ProtocolError(f"unknown command: {command}")
     fields: dict[str, str] = {}
     for line in lines[1:]:

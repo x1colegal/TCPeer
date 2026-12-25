@@ -2,6 +2,13 @@
 
 All notable changes to TCPeer are documented in this file.
 
+## [1.0-beta.142] - 2026-12-25
+
+### Fixed
+- Exclude RFC 4941 temporary, DAD-failed, deprecated, and tentative IPv6 addresses (`flags & 0x69`) in Android `discoverSecondarySystemAddresses()` so `REGISTER` and `UPDATE-UNDERLAY-IPs` never advertise temporary IPv6 addresses (`TcpPeerVpnService.kt`).
+- Allow mixed-case control command names in `protocol.py` (case-insensitive allowlist matching) and `TcpPeerProtocol.kt`, use `UPDATE-UNDERLAY-IPs` consistently across Android, Linux, and coordinator, and include updated `Local-IPv4` / `Local-IPv4-Prefix` / `Local-IPv6` fields when they change.
+- Prefer primary local IPv4/IPv6 candidate pairs first in `coordinator.py` and rotate to secondary addresses (e.g. hotspot interface) only after a failed punch attempt, resetting back to primary on `PUNCH-SUCCESS`.
+
 ## [1.0-beta.141] - 2026-12-25
 
 ### Fixed
