@@ -644,6 +644,47 @@ class TcpPeerVpnService : VpnService() {
         fun formatPortPool(pool: List<Pair<Int, Int>>): String =
             synchronized(pool) { pool.joinToString(",") { "${it.first}:${it.second}" } }
 
+        fun discoverSecondarySystemAddresses(
+            primaryIpv4: String,
+            primaryIpv6: String,
+        ): Pair<List<String>, List<String>> {
+            val secIpv4 = linkedSetOf<String>()
+            val secIpv6 = linkedSetOf<String>()
+            runCatching {
+                val interfaces = java.net.NetworkInterface.getNetworkInterfaces()?.toList()
+                    ?: return emptyList<String>() to emptyList()
+                val primaryV4Ifaces = interfaces.filter { iface ->
+                    primaryIpv4.isNotBlank() && iface.inetAddresses.toList().any {
+                        it is Inet4Address && it.hostAddress == primaryIpv4
+                    }
+                }.map { it.name }.toSet()
+                val primaryV6Ifaces = interfaces.filter { iface ->
+                    primaryIpv6.isNotBlank() && iface.inetAddresses.toList().any {
+                        it is Inet6Address && it.hostAddress?.substringBefore('%') == primaryIpv6
+                    }
+                }.map { it.name }.toSet()
+                for (iface in interfaces) {
+                    if (!iface.isUp || iface.isLoopback) continue
+                    val name = iface.name?.lowercase().orEmpty()
+                    if (name == "lo" || name.startsWith("tun") || name.startsWith("dummy")) continue
+                    val addrs = iface.inetAddresses ?: continue
+                    for (addr in addrs) {
+                        if (addr.isLinkLocalAddress || addr.isLoopbackAddress || addr.isMulticastAddress || addr.isAnyLocalAddress) {
+                            continue
+                        }
+                        val host = addr.hostAddress?.substringBefore('%') ?: continue
+                        if (host.isBlank()) continue
+                        if (addr is Inet6Address) {
+                            if (iface.name !in primaryV6Ifaces && host != primaryIpv6) secIpv6.add(host)
+                        } else if (addr is Inet4Address) {
+                            if (iface.name !in primaryV4Ifaces && host != primaryIpv4) secIpv4.add(host)
+                        }
+                    }
+                }
+            }
+            return secIpv4.toList() to secIpv6.toList()
+        }
+
         fun buildRegisterMessage(): ControlMessage {
             advertisedIpv4 = endpointIpv4?.address.orEmpty()
             advertisedIpv6 = endpointIpv6?.address.orEmpty()
@@ -655,18 +696,32 @@ class TcpPeerVpnService : VpnService() {
                 localIpv6.firstOrNull { it.hostAddress?.substringBefore('%') == advertisedIpv6 }
                     ?: localIpv6.firstOrNull()
             } else null
+            val localIpv4Primary = localIpv4Address?.hostAddress.orEmpty()
+            val localIpv6Primary = localIpv6Address?.hostAddress?.substringBefore('%').orEmpty()
+            val (secIpv4, secIpv6) = discoverSecondarySystemAddresses(
+                primaryIpv4 = advertisedIpv4.ifBlank { localIpv4Primary },
+                primaryIpv6 = advertisedIpv6.ifBlank { localIpv6Primary },
+            )
+            val ipv4List = buildList {
+                if (advertisedIpv4.isNotBlank()) add(advertisedIpv4)
+                secIpv4.filter { it != localIpv4Primary }.forEach(::add)
+            }
+            val ipv6List = buildList {
+                if (advertisedIpv6.isNotBlank()) add(advertisedIpv6)
+                secIpv6.filter { it != localIpv6Primary }.forEach(::add)
+            }
             activeLocalIpv4 = localIpv4Address?.hostAddress
             activeLocalIpv6 = localIpv6Address?.hostAddress?.substringBefore('%')
             return ControlMessage("REGISTER", linkedMapOf(
                 "Peer-ID" to config.peerId,
                 "Device-Name" to config.deviceName,
-                "IPv4" to advertisedIpv4,
-                "IPv6" to advertisedIpv6,
+                "IPv4" to ipv4List.joinToString(","),
+                "IPv6" to ipv6List.joinToString(","),
                 "Mapped-IPv4-Port" to (mappedIpv4Port?.toString() ?: ""),
                 "Mapped-IPv6-Port" to (mappedIpv6Port?.toString() ?: ""),
-                "Local-IPv4" to (localIpv4Address?.hostAddress ?: ""),
+                "Local-IPv4" to localIpv4Primary,
                 "Local-IPv4-Prefix" to (TransportPolicy.prefixLength(localIpv4Address)?.toString() ?: ""),
-                "Local-IPv6" to (localIpv6Address?.hostAddress?.substringBefore('%') ?: ""),
+                "Local-IPv6" to localIpv6Primary,
                 "Port" to config.directPort.toString(),
                 "Role" to "Client",
                 "Platform" to "Android",

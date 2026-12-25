@@ -453,6 +453,40 @@ class CoordinatorPoolRandomizationTests(unittest.TestCase):
         self.assertNotEqual(a2, a1)
         self.assertNotEqual(b2, b1)
 
+    def test_resolve_local_ipv6_pair_prefers_secondary_hotspot_address(self) -> None:
+        hotspot = SimpleNamespace(
+            local_ipv6="2804:18:196e:18d7:18f4:3b26:b9b9:8936",
+            secondary_ipv6=["2804:18:196e:18d7::56"],
+        )
+        client = SimpleNamespace(
+            local_ipv6="2804:18:196e:18d7:36be:ff:fe8f:cdb9",
+            secondary_ipv6=[],
+        )
+        self.assertEqual(
+            Coordinator._resolve_local_ipv6_pair(hotspot, client),
+            ("2804:18:196e:18d7::56", "2804:18:196e:18d7:36be:ff:fe8f:cdb9"),
+        )
+        self.assertEqual(
+            Coordinator._resolve_local_ipv6_pair(client, hotspot),
+            ("2804:18:196e:18d7:36be:ff:fe8f:cdb9", "2804:18:196e:18d7::56"),
+        )
+
+    def test_resolve_local_ipv4_pair_prefers_secondary_hotspot_address(self) -> None:
+        hotspot = SimpleNamespace(
+            local_ipv4="10.123.45.1",
+            local_ipv4_prefix=24,
+            secondary_ipv4=["192.168.43.1"],
+        )
+        client = SimpleNamespace(
+            local_ipv4="192.168.43.25",
+            local_ipv4_prefix=24,
+            secondary_ipv4=[],
+        )
+        self.assertEqual(
+            Coordinator._resolve_local_ipv4_pair(hotspot, client),
+            ("192.168.43.1", "192.168.43.25"),
+        )
+
 
 class CliSettingsTests(unittest.TestCase):
     def test_apply_toml_settings_updates_prefix_and_booleans(self) -> None:

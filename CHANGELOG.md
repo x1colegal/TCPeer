@@ -2,6 +2,11 @@
 
 All notable changes to TCPeer are documented in this file.
 
+## [1.0-beta.139] - 2026-12-24
+
+### Added
+- Advertise secondary non-link-local IPv4 and IPv6 addresses from other system interfaces (e.g. mobile hotspot `ap_br_swlan0`) as comma-separated entries in `IPv4`/`IPv6` during `REGISTER` without touching `Local-IPv6` (`TcpPeerVpnService.kt`), and prefer matching secondary addresses when resolving local LAN candidates (`coordinator.py`).
+
 ## [Unreleased]
 
 ### Changed
@@ -13,8 +18,6 @@ All notable changes to TCPeer are documented in this file.
 
 ### Fixed
 - Move periodic `PEER-INFO List` refresh out of `coordinatorControlJob`'s read loop into its own coroutine (`TcpPeerVpnService.kt`) so `delay(DEVICE_REFRESH_INTERVAL_MS)` never pauses reading `PUNCH-GO`, `PING`, `PONG`, `BYE!`, or `Punch-Request` for 5s.
-
-## [Unreleased]
 
 ### Fixed
 - Fix `Client._query_observed_endpoint` (`client.py`) dropping ports `7445..7451` during `REGISTER` due to an early `return` inside a `finally:` block, so Linux clients now register all 8 IPv4/IPv6 port-pool mappings instead of falling back to `:7444`.
