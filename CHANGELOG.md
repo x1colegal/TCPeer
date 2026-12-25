@@ -2,6 +2,12 @@
 
 All notable changes to TCPeer are documented in this file.
 
+## [1.0-beta.143] - 2026-12-25
+
+### Changed
+- Use explicit `Add-Local-IPv4` / `Remove-Local-IPv4` / `Add-Local-IPv6` / `Remove-Local-IPv6` delta headers in `UPDATE-UNDERLAY-IPs` (never clearing a local address just because a field is omitted) across Android, Linux, and coordinator (`TcpPeerVpnService.kt`, `server.py`, `coordinator.py`).
+- Extend primary-first candidate selection and rotate-on-failed-attempt cursor in `coordinator.py` to public (non-local) IPv4/IPv6 candidate pairs as well.
+
 ## [1.0-beta.142] - 2026-12-25
 
 ### Fixed

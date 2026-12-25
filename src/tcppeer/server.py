@@ -492,8 +492,10 @@ class Server:
         remove_v6 = sorted(prev_v6 - current_v6)
         effective_local_v4 = local_v4
         effective_local_v6 = local_v6 if primary_v6 else ""
-        local_v4_changed = effective_local_v4 != getattr(self, "_advertised_local_ipv4", "")
-        local_v6_changed = effective_local_v6 != getattr(self, "_advertised_local_ipv6", "")
+        prev_local_v4 = getattr(self, "_advertised_local_ipv4", "")
+        prev_local_v6 = getattr(self, "_advertised_local_ipv6", "")
+        local_v4_changed = effective_local_v4 != prev_local_v4
+        local_v6_changed = effective_local_v6 != prev_local_v6
         if not (add_v4 or remove_v4 or add_v6 or remove_v6 or local_v4_changed or local_v6_changed):
             return
         fields: dict[str, str] = {}
@@ -506,11 +508,16 @@ class Server:
         if remove_v6:
             fields["Remove-IPv6"] = ",".join(remove_v6)
         if local_v4_changed:
-            fields["Local-IPv4"] = effective_local_v4
+            if prev_local_v4:
+                fields["Remove-Local-IPv4"] = prev_local_v4
             if effective_local_v4:
+                fields["Add-Local-IPv4"] = effective_local_v4
                 fields["Local-IPv4-Prefix"] = str(discover_ipv4_prefix(effective_local_v4) or "")
         if local_v6_changed:
-            fields["Local-IPv6"] = effective_local_v6
+            if prev_local_v6:
+                fields["Remove-Local-IPv6"] = prev_local_v6
+            if effective_local_v6:
+                fields["Add-Local-IPv6"] = effective_local_v6
         writer.write(ControlMessage("UPDATE-UNDERLAY-IPs", fields).encode())
         await writer.drain()
         self._advertised_secondary_ipv4 = current_v4
@@ -518,13 +525,15 @@ class Server:
         self._advertised_local_ipv4 = effective_local_v4
         self._advertised_local_ipv6 = effective_local_v6
         LOG.info(
-            "Sent UPDATE-UNDERLAY-IPs +v4=%s -v4=%s +v6=%s -v6=%s lv4=%s lv6=%s",
+            "Sent UPDATE-UNDERLAY-IPs +v4=%s -v4=%s +v6=%s -v6=%s +lv4=%s -lv4=%s +lv6=%s -lv6=%s",
             ",".join(add_v4) or "-",
             ",".join(remove_v4) or "-",
             ",".join(add_v6) or "-",
             ",".join(remove_v6) or "-",
-            effective_local_v4 if local_v4_changed else "-",
-            effective_local_v6 if local_v6_changed else "-",
+            effective_local_v4 if (local_v4_changed and effective_local_v4) else "-",
+            prev_local_v4 if (local_v4_changed and prev_local_v4) else "-",
+            effective_local_v6 if (local_v6_changed and effective_local_v6) else "-",
+            prev_local_v6 if (local_v6_changed and prev_local_v6) else "-",
         )
 
     def _configure_tunnel(self) -> None:

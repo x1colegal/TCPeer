@@ -515,38 +515,55 @@ class Coordinator:
                 for addr in add_v6:
                     if addr != peer.declared_ipv6 and addr not in peer.secondary_ipv6 and is_usable_ipv6(addr):
                         peer.secondary_ipv6.append(addr)
-            new_local_v4 = message.get("Local-IPv4")
-            if new_local_v4 is not None:
-                new_local_v4 = new_local_v4.strip()
-                if not new_local_v4:
-                    peer.local_ipv4 = None
-                    peer.local_ipv4_prefix = None
-                else:
-                    try:
-                        parsed_lv4 = ipaddress.IPv4Address(new_local_v4)
-                        if not parsed_lv4.is_loopback and not parsed_lv4.is_link_local and not parsed_lv4.is_unspecified:
-                            peer.local_ipv4 = new_local_v4
-                            prefix_raw = message.get("Local-IPv4-Prefix")
-                            if prefix_raw is not None:
-                                peer.local_ipv4_prefix = self._parse_ipv4_prefix(prefix_raw)
-                    except ipaddress.AddressValueError:
-                        pass
-            new_local_v6 = message.get("Local-IPv6")
-            if new_local_v6 is not None:
-                new_local_v6 = new_local_v6.strip().split("%", 1)[0]
-                if not new_local_v6:
-                    peer.local_ipv6 = None
-                elif is_usable_ipv6(new_local_v6):
-                    peer.local_ipv6 = new_local_v6
+            remove_local_v4 = {
+                e.strip()
+                for e in (message.get("Remove-Local-IPv4") or "").split(",")
+                if e.strip()
+            }
+            add_local_v4 = [
+                e.strip()
+                for e in (message.get("Add-Local-IPv4") or "").split(",")
+                if e.strip()
+            ]
+            if remove_local_v4 and peer.local_ipv4 in remove_local_v4:
+                peer.local_ipv4 = None
+                peer.local_ipv4_prefix = None
+            for addr in add_local_v4:
+                try:
+                    parsed_lv4 = ipaddress.IPv4Address(addr)
+                except ipaddress.AddressValueError:
+                    continue
+                if not parsed_lv4.is_loopback and not parsed_lv4.is_link_local and not parsed_lv4.is_unspecified:
+                    peer.local_ipv4 = addr
+                    prefix_raw = message.get("Local-IPv4-Prefix")
+                    if prefix_raw is not None:
+                        peer.local_ipv4_prefix = self._parse_ipv4_prefix(prefix_raw)
+            remove_local_v6 = {
+                e.strip().split("%", 1)[0]
+                for e in (message.get("Remove-Local-IPv6") or "").split(",")
+                if e.strip()
+            }
+            add_local_v6 = [
+                e.strip().split("%", 1)[0]
+                for e in (message.get("Add-Local-IPv6") or "").split(",")
+                if e.strip()
+            ]
+            if remove_local_v6 and peer.local_ipv6 in remove_local_v6:
+                peer.local_ipv6 = None
+            for addr in add_local_v6:
+                if is_usable_ipv6(addr):
+                    peer.local_ipv6 = addr
             LOG.info(
-                "Peer %s updated underlay IPs: +v4=%s -v4=%s +v6=%s -v6=%s lv4=%s lv6=%s (sec_v4=%s sec_v6=%s)",
+                "Peer %s updated underlay IPs: +v4=%s -v4=%s +v6=%s -v6=%s +lv4=%s -lv4=%s +lv6=%s -lv6=%s (sec_v4=%s sec_v6=%s)",
                 peer.peer_id,
                 ",".join(add_v4) or "-",
                 ",".join(sorted(remove_v4)) or "-",
                 ",".join(add_v6) or "-",
                 ",".join(sorted(remove_v6)) or "-",
-                peer.local_ipv4 or "-",
-                peer.local_ipv6 or "-",
+                ",".join(add_local_v4) or "-",
+                ",".join(sorted(remove_local_v4)) or "-",
+                ",".join(add_local_v6) or "-",
+                ",".join(sorted(remove_local_v6)) or "-",
                 ",".join(peer.secondary_ipv4) or "-",
                 ",".join(peer.secondary_ipv6) or "-",
             )
@@ -927,6 +944,20 @@ class Coordinator:
                 6 if both_ipv6 else 4, left.peer_id, right.peer_id, attempt_index,
                 left_address, right_address,
             )
+        else:
+            public_pair = (
+                self._resolve_public_ipv6_pair(left, right, attempt_index=attempt_index)
+                if both_ipv6
+                else self._resolve_public_ipv4_pair(left, right, attempt_index=attempt_index)
+            )
+            if public_pair is not None:
+                left_address, right_address = public_pair
+                self._pair_candidate_cursor[pair] = attempt_index + 1
+                LOG.info(
+                    "Using public TCP%s candidates for peers %s and %s (idx=%d: %s <-> %s)",
+                    6 if both_ipv6 else 4, left.peer_id, right.peer_id, attempt_index,
+                    left_address, right_address,
+                )
         if not left_address or not right_address or not left_port or not right_port:
             await self.send(left.writer, "ERROR", Reason="no endpoint for the required address family")
             await self.send(right.writer, "ERROR", Reason="no endpoint for the required address family")
@@ -1322,6 +1353,105 @@ class Coordinator:
     ) -> tuple[str, str] | None:
         """Pick matching local IPv4 addresses, preferring primary first and rotating on failure."""
         candidates = cls._local_ipv4_candidates(left, right)
+        if not candidates:
+            return None
+        return candidates[attempt_index % len(candidates)]
+
+    @classmethod
+    def _public_ipv6_candidates(
+        cls,
+        left: RegisteredPeer,
+        right: RegisteredPeer,
+    ) -> list[tuple[str, str]]:
+        """Return public IPv6 candidate pairs, preferring primary first."""
+        def _peer_groups(p: RegisteredPeer) -> tuple[list[str], list[str]]:
+            prims: list[str] = []
+            for cand in (getattr(p, "declared_ipv6", None), getattr(p, "observed_address", None)):
+                if is_usable_ipv6(cand) and cand not in prims:
+                    prims.append(cand)
+            sec = [a for a in getattr(p, "secondary_ipv6", ()) if is_usable_ipv6(a) and a not in prims]
+            return prims, sec
+
+        left_prims, left_sec = _peer_groups(left)
+        right_prims, right_sec = _peer_groups(right)
+        candidates: list[tuple[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for l_group, r_group in (
+            (left_prims, right_prims),
+            (left_prims, right_sec),
+            (left_sec, right_prims),
+            (left_sec, right_sec),
+        ):
+            for la in l_group:
+                for ra in r_group:
+                    pair = (la, ra)
+                    if pair not in seen:
+                        seen.add(pair)
+                        candidates.append(pair)
+        return candidates
+
+    @classmethod
+    def _resolve_public_ipv6_pair(
+        cls,
+        left: RegisteredPeer,
+        right: RegisteredPeer,
+        attempt_index: int = 0,
+    ) -> tuple[str, str] | None:
+        candidates = cls._public_ipv6_candidates(left, right)
+        if not candidates:
+            return None
+        return candidates[attempt_index % len(candidates)]
+
+    @classmethod
+    def _public_ipv4_candidates(
+        cls,
+        left: RegisteredPeer,
+        right: RegisteredPeer,
+    ) -> list[tuple[str, str]]:
+        """Return public IPv4 candidate pairs, preferring primary first."""
+        def _is_v4(addr: str | None) -> bool:
+            if not addr:
+                return False
+            try:
+                parsed = ipaddress.IPv4Address(addr)
+            except ipaddress.AddressValueError:
+                return False
+            return not parsed.is_loopback and not parsed.is_link_local and not parsed.is_unspecified
+
+        def _peer_groups(p: RegisteredPeer) -> tuple[list[str], list[str]]:
+            prims: list[str] = []
+            for cand in (getattr(p, "observed_address", None), getattr(p, "declared_ipv4", None)):
+                if _is_v4(cand) and cand not in prims:
+                    prims.append(cand)
+            sec = [a for a in getattr(p, "secondary_ipv4", ()) if _is_v4(a) and a not in prims]
+            return prims, sec
+
+        left_prims, left_sec = _peer_groups(left)
+        right_prims, right_sec = _peer_groups(right)
+        candidates: list[tuple[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for l_group, r_group in (
+            (left_prims, right_prims),
+            (left_prims, right_sec),
+            (left_sec, right_prims),
+            (left_sec, right_sec),
+        ):
+            for la in l_group:
+                for ra in r_group:
+                    pair = (la, ra)
+                    if pair not in seen:
+                        seen.add(pair)
+                        candidates.append(pair)
+        return candidates
+
+    @classmethod
+    def _resolve_public_ipv4_pair(
+        cls,
+        left: RegisteredPeer,
+        right: RegisteredPeer,
+        attempt_index: int = 0,
+    ) -> tuple[str, str] | None:
+        candidates = cls._public_ipv4_candidates(left, right)
         if not candidates:
             return None
         return candidates[attempt_index % len(candidates)]

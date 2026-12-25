@@ -908,15 +908,46 @@ class Dhcpv6PdAndUnassignedDropTests(unittest.TestCase):
         asyncio.run(coordinator.handle_message(peer, ControlMessage("UPDATE-UNDERLAY-IPs", {"Add-IPv6": "2804:18:112d:5904::73"})))
         self.assertEqual(peer.secondary_ipv6, ["2804:18:112d:5904::73"])
 
-        # Updating Local-IPv4 / Local-IPv6 directly
+        # Updating Local-IPv4 / Local-IPv6 via explicit Add/Remove (omitting never clears)
         asyncio.run(coordinator.handle_message(peer, ControlMessage("UPDATE-UNDERLAY-IPs", {
-            "Local-IPv4": "192.168.15.44",
+            "Add-Local-IPv4": "192.168.15.44",
             "Local-IPv4-Prefix": "24",
-            "Local-IPv6": "2804:7f6:a703:cef4:9ad7:42ff:fe16:8108",
+            "Add-Local-IPv6": "2804:7f6:a703:cef4:9ad7:42ff:fe16:8108",
         })))
         self.assertEqual(peer.local_ipv4, "192.168.15.44")
         self.assertEqual(peer.local_ipv4_prefix, 24)
         self.assertEqual(peer.local_ipv6, "2804:7f6:a703:cef4:9ad7:42ff:fe16:8108")
+        # Omitted Remove-Local-* does not clear existing local addresses
+        asyncio.run(coordinator.handle_message(peer, ControlMessage("UPDATE-UNDERLAY-IPs", {
+            "Remove-Local-IPv6": "2804:18:112d:5904::99",
+        })))
+        self.assertEqual(peer.local_ipv6, "2804:7f6:a703:cef4:9ad7:42ff:fe16:8108")
+        # Explicit matching Remove-Local-* clears it
+        asyncio.run(coordinator.handle_message(peer, ControlMessage("UPDATE-UNDERLAY-IPs", {
+            "Remove-Local-IPv6": "2804:7f6:a703:cef4:9ad7:42ff:fe16:8108",
+        })))
+        self.assertIsNone(peer.local_ipv6)
+
+        # Public candidate rotation: primary first on attempt 0, secondary on attempt 1
+        pub_a = RegisteredPeer(
+            peer_id="pub-a",
+            network="legal",
+            writer=MagicMock(),
+            observed_address="2001:db8:1::1",
+            observed_port=7444,
+            declared_ipv6="2001:db8:1::1",
+            secondary_ipv6=["2001:db8:2::1"],
+        )
+        pub_b = RegisteredPeer(
+            peer_id="pub-b",
+            network="legal",
+            writer=MagicMock(),
+            observed_address="2001:db8:9::1",
+            observed_port=7444,
+            declared_ipv6="2001:db8:9::1",
+        )
+        self.assertEqual(Coordinator._resolve_public_ipv6_pair(pub_a, pub_b, 0), ("2001:db8:1::1", "2001:db8:9::1"))
+        self.assertEqual(Coordinator._resolve_public_ipv6_pair(pub_a, pub_b, 1), ("2001:db8:2::1", "2001:db8:9::1"))
 
         # _resolve_local_ipv6_pair prefers primary on attempt 0 and rotates to ::73 on attempt 1
         tablet = RegisteredPeer(

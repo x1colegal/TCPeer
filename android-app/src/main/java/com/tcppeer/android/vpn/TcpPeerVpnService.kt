@@ -796,9 +796,12 @@ class TcpPeerVpnService : VpnService() {
             if (removeV4.isNotEmpty()) fields["Remove-IPv4"] = removeV4.joinToString(",")
             if (addV6.isNotEmpty()) fields["Add-IPv6"] = addV6.joinToString(",")
             if (removeV6.isNotEmpty()) fields["Remove-IPv6"] = removeV6.joinToString(",")
+            val prevLocalV4 = advertisedLocalIpv4
+            val prevLocalV6 = advertisedLocalIpv6
             if (localV4Changed) {
-                fields["Local-IPv4"] = curLocalV4
+                if (prevLocalV4.isNotBlank()) fields["Remove-Local-IPv4"] = prevLocalV4
                 if (curLocalV4.isNotBlank()) {
+                    fields["Add-Local-IPv4"] = curLocalV4
                     val curPrefix = localIpv4.firstOrNull { it.hostAddress == curLocalV4 }
                         ?.let { TransportPolicy.prefixLength(it)?.toString() }
                         .orEmpty()
@@ -806,7 +809,8 @@ class TcpPeerVpnService : VpnService() {
                 }
             }
             if (localV6Changed) {
-                fields["Local-IPv6"] = curLocalV6
+                if (prevLocalV6.isNotBlank()) fields["Remove-Local-IPv6"] = prevLocalV6
+                if (curLocalV6.isNotBlank()) fields["Add-Local-IPv6"] = curLocalV6
             }
             writeCoordinatorControl(controlOutput, ControlMessage("UPDATE-UNDERLAY-IPs", fields))
             advertisedSecondaryIpv4 = currentSecV4
@@ -819,8 +823,10 @@ class TcpPeerVpnService : VpnService() {
                     "-v4=${removeV4.joinToString(",").ifEmpty { "-" }} " +
                     "+v6=${addV6.joinToString(",").ifEmpty { "-" }} " +
                     "-v6=${removeV6.joinToString(",").ifEmpty { "-" }} " +
-                    "lv4=${if (localV4Changed) curLocalV4.ifEmpty { "-" } else "-"} " +
-                    "lv6=${if (localV6Changed) curLocalV6.ifEmpty { "-" } else "-"}"
+                    "+lv4=${if (localV4Changed) curLocalV4.ifEmpty { "-" } else "-"} " +
+                    "-lv4=${if (localV4Changed) prevLocalV4.ifEmpty { "-" } else "-"} " +
+                    "+lv6=${if (localV6Changed) curLocalV6.ifEmpty { "-" } else "-"} " +
+                    "-lv6=${if (localV6Changed) prevLocalV6.ifEmpty { "-" } else "-"}"
             )
         }
 
