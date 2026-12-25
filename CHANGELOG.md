@@ -2,6 +2,12 @@
 
 All notable changes to TCPeer are documented in this file.
 
+## [1.0-beta.141] - 2026-12-25
+
+### Fixed
+- Add `UPDATE-UNDERLAY-IPS` control command so Android and Linux nodes send only added and removed secondary underlay IPv4/IPv6 addresses (e.g. when a hotspot interface like `ap_br_swlan0` comes up or changes IP after `REGISTER`), updating `peer.secondary_ipv4` and `peer.secondary_ipv6` on the coordinator without re-sending the full IP list (`TcpPeerVpnService.kt`, `server.py`, `coordinator.py`).
+- Bind Android coordinator and endpoint-query IPv6 sockets to the discovered stable non-temporary IPv6 instead of wildcard `::` (`TcpPeerVpnService.kt`), and stop overwriting a valid declared IPv6 with `observed_address` during `REGISTER` (`coordinator.py`).
+
 ## [1.0-beta.140] - 2026-12-24
 
 ### Fixed

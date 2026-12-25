@@ -864,6 +864,122 @@ class Dhcpv6PdAndUnassignedDropTests(unittest.TestCase):
         )
         self.assertTrue(Coordinator._peer_ports_ready(expired))
 
+    def test_coordinator_update_underlay_ips_delta(self) -> None:
+        from tcppeer.coordinator import Coordinator, RegisteredPeer
+        from tcppeer.protocol import ControlMessage
+
+        coordinator = object.__new__(Coordinator)
+        peer = RegisteredPeer(
+            peer_id="android-s24",
+            network="legal",
+            writer=MagicMock(),
+            observed_address="2804:18:112d:5904:18f4:56e5:38cf:72fe",
+            observed_port=7444,
+            declared_ipv4="192.0.0.4",
+            declared_ipv6="2804:18:112d:5904:18f4:56e5:38cf:72fe",
+            secondary_ipv4=["10.0.0.1"],
+            secondary_ipv6=["2804:18:112d:5904::2b"],
+        )
+
+        # Replace ::2b with ::73, add hotspot IPv4, ignore primary/loopback/invalid
+        msg = ControlMessage(
+            "UPDATE-UNDERLAY-IPS",
+            {
+                "Add-IPv4": "10.198.169.170,192.0.0.4,127.0.0.1,not-an-ip",
+                "Remove-IPv4": "10.0.0.1",
+                "Add-IPv6": "2804:18:112d:5904::73,2804:18:112d:5904:18f4:56e5:38cf:72fe,fe80::1",
+                "Remove-IPv6": "2804:18:112d:5904::2b",
+            },
+        )
+        asyncio.run(coordinator.handle_message(peer, msg))
+        self.assertEqual(peer.secondary_ipv4, ["10.198.169.170"])
+        self.assertEqual(peer.secondary_ipv6, ["2804:18:112d:5904::73"])
+
+        # Re-adding the same IP does not duplicate it
+        asyncio.run(coordinator.handle_message(peer, ControlMessage("UPDATE-UNDERLAY-IPS", {"Add-IPv6": "2804:18:112d:5904::73"})))
+        self.assertEqual(peer.secondary_ipv6, ["2804:18:112d:5904::73"])
+
+        # _resolve_local_ipv6_pair now picks ::73 for hotspot peer
+        tablet = RegisteredPeer(
+            peer_id="android-tablet",
+            network="legal",
+            writer=MagicMock(),
+            observed_address="2804:18:112d:5904:36be:ff:fe8f:cdb9",
+            observed_port=7445,
+            declared_ipv6="2804:18:112d:5904:36be:ff:fe8f:cdb9",
+            local_ipv6="2804:18:112d:5904:36be:ff:fe8f:cdb9",
+        )
+        self.assertEqual(
+            Coordinator._resolve_local_ipv6_pair(peer, tablet),
+            ("2804:18:112d:5904::73", "2804:18:112d:5904:36be:ff:fe8f:cdb9"),
+        )
+
+    def test_linux_server_sends_update_underlay_ips_delta_only(self) -> None:
+        server = object.__new__(Server)
+        server._registered_ipv4 = "192.0.0.4"
+        server._registered_ipv6 = "2804:18:112d:5904:18f4:56e5:38cf:72fe"
+        server._direct_bind_ipv4 = "192.0.0.4"
+        server._direct_bind_ipv6 = "2804:18:112d:5904:18f4:56e5:38cf:72fe"
+        server._advertised_secondary_ipv4 = {"10.0.0.1"}
+        server._advertised_secondary_ipv6 = {"2804:18:112d:5904::2b"}
+        written = bytearray()
+        writer = SimpleNamespace(
+            write=lambda data: written.extend(data),
+            drain=AsyncMock(),
+            is_closing=lambda: False,
+        )
+
+        with patch(
+            "tcppeer.server.discover_secondary_system_addresses",
+            return_value=(["10.198.169.170"], ["2804:18:112d:5904::73"]),
+        ):
+            asyncio.run(server._send_underlay_ip_delta_if_changed(writer))
+
+        payload = bytes(written).decode()
+        self.assertIn("TPCP/2 UPDATE-UNDERLAY-IPS\r\n", payload)
+        self.assertIn("Add-IPv4: 10.198.169.170\r\n", payload)
+        self.assertIn("Remove-IPv4: 10.0.0.1\r\n", payload)
+        self.assertIn("Add-IPv6: 2804:18:112d:5904::73\r\n", payload)
+        self.assertIn("Remove-IPv6: 2804:18:112d:5904::2b\r\n", payload)
+
+        # No change -> sends nothing
+        written.clear()
+        with patch(
+            "tcppeer.server.discover_secondary_system_addresses",
+            return_value=(["10.198.169.170"], ["2804:18:112d:5904::73"]),
+        ):
+            asyncio.run(server._send_underlay_ip_delta_if_changed(writer))
+        self.assertEqual(bytes(written), b"")
+
+    def test_coordinator_preserves_declared_ipv6_over_observed_temp_addr(self) -> None:
+        from tcppeer.coordinator import Coordinator, RegisteredPeer
+        from tcppeer.protocol import ControlMessage
+
+        coordinator = object.__new__(Coordinator)
+        coordinator.known_peers = {("legal", "android-tablet"): SimpleNamespace(
+            display_name="", role="", platform="", ipv4="", ipv6="",
+            overlay_ipv4="", overlay_ipv6="", online=False, last_seen=0,
+        )}
+        coordinator._persist = MagicMock()
+        coordinator.send = AsyncMock()
+        peer = RegisteredPeer(
+            peer_id="android-tablet",
+            network="legal",
+            writer=MagicMock(),
+            observed_address="2804:18:10ff:1ca3:a44a:a726:64d6:6447",
+            observed_port=7444,
+        )
+        msg = ControlMessage("REGISTER", {
+            "Device-Name": "GT-P5200",
+            "IPv6": "2804:18:10ff:1ca3:36be:ff:fe8f:cdb9",
+            "Local-IPv6": "2804:18:10ff:1ca3:36be:ff:fe8f:cdb9",
+            "Port": "7444",
+            "Role": "Client",
+            "Platform": "Android",
+        })
+        asyncio.run(coordinator.handle_message(peer, msg))
+        self.assertEqual(peer.declared_ipv6, "2804:18:10ff:1ca3:36be:ff:fe8f:cdb9")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -225,6 +225,83 @@ def discover_ipv4_prefix(address: str | None) -> int | None:
     return None
 
 
+def discover_secondary_system_addresses(
+    primary_ipv4: str = "",
+    primary_ipv6: str = "",
+) -> tuple[list[str], list[str]]:
+    """Return non-link-local IPv4/IPv6 addresses from non-primary interfaces."""
+    skip_prefixes = ("lo", "tun", "tap", "dummy", "tcppeer")
+    v4_by_iface: dict[str, list[str]] = {}
+    v6_by_iface: dict[str, list[str]] = {}
+    primary_v4_ifaces: set[str] = set()
+    primary_v6_ifaces: set[str] = set()
+
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        for _index, name in socket.if_nameindex():
+            if name == "lo" or name.lower().startswith(skip_prefixes):
+                continue
+            request = struct.pack("256s", name.encode("ascii", "ignore")[:15])
+            try:
+                candidate = socket.inet_ntoa(
+                    fcntl.ioctl(probe.fileno(), 0x8915, request)[20:24],
+                )
+                parsed = ipaddress.IPv4Address(candidate)
+            except (OSError, ValueError):
+                continue
+            if parsed.is_loopback or parsed.is_link_local or parsed.is_multicast or parsed.is_unspecified:
+                continue
+            if primary_ipv4 and candidate == primary_ipv4:
+                primary_v4_ifaces.add(name)
+            v4_by_iface.setdefault(name, []).append(candidate)
+    finally:
+        probe.close()
+
+    try:
+        rows = Path("/proc/net/if_inet6").read_text(encoding="ascii").splitlines()
+    except OSError:
+        rows = []
+    for row in rows:
+        fields = row.split()
+        if len(fields) != 6:
+            continue
+        raw, _index, _prefix, _scope, flags, name = fields
+        if name == "lo" or name.lower().startswith(skip_prefixes):
+            continue
+        try:
+            flags_int = int(flags, 16)
+            address = str(ipaddress.IPv6Address(int(raw, 16)))
+        except ValueError:
+            continue
+        if flags_int & 0x69 or not is_usable_ipv6(address):
+            continue
+        if primary_ipv6 and address == primary_ipv6:
+            primary_v6_ifaces.add(name)
+        v6_by_iface.setdefault(name, []).append(address)
+
+    sec_v4: list[str] = []
+    seen_v4: set[str] = set()
+    for iface, addrs in v4_by_iface.items():
+        if iface in primary_v4_ifaces:
+            continue
+        for addr in addrs:
+            if addr != primary_ipv4 and addr not in seen_v4:
+                seen_v4.add(addr)
+                sec_v4.append(addr)
+
+    sec_v6: list[str] = []
+    seen_v6: set[str] = set()
+    for iface, addrs in v6_by_iface.items():
+        if iface in primary_v6_ifaces:
+            continue
+        for addr in addrs:
+            if addr != primary_ipv6 and addr not in seen_v6:
+                seen_v6.add(addr)
+                sec_v6.append(addr)
+
+    return sec_v4, sec_v6
+
+
 def _close_with_reset(writer: asyncio.StreamWriter | None) -> None:
     """Close *writer* with an immediate TCP RST by setting SO_LINGER(1, 0)."""
     if writer is None:
@@ -366,12 +443,71 @@ class Server:
         self._secondary_exit_assigned = False
         self._secondary_exit_assignment: PeerAddressAssignment | None = None
         self._multicast_dedup = PdMulticastDeduper()
+        self._advertised_secondary_ipv4: set[str] = set()
+        self._advertised_secondary_ipv6: set[str] = set()
 
     def _registration_role(self) -> str:
         return "Exit-Node"
 
     def _registration_overlays(self) -> tuple[str, str]:
         return str(self._active_server_ipv4), str(self._active_server_ipv6)
+
+    def _register_address_fields(self) -> tuple[str, str]:
+        primary_v4 = self._registered_ipv4 or ""
+        primary_v6 = self._registered_ipv6 or ""
+        local_v4 = self._direct_bind_ipv4 or ""
+        local_v6 = self._direct_bind_ipv6 or ""
+        sec_v4_raw, sec_v6_raw = discover_secondary_system_addresses(
+            primary_ipv4=primary_v4 or local_v4,
+            primary_ipv6=primary_v6 or local_v6,
+        )
+        sec_v4 = [a for a in sec_v4_raw if a != local_v4 and a != primary_v4]
+        sec_v6 = [a for a in sec_v6_raw if a != local_v6 and a != primary_v6]
+        self._advertised_secondary_ipv4 = set(sec_v4)
+        self._advertised_secondary_ipv6 = set(sec_v6)
+        ipv4_list = ([primary_v4] if primary_v4 else []) + sec_v4
+        ipv6_list = ([primary_v6] if primary_v6 else []) + sec_v6
+        return ",".join(ipv4_list), ",".join(ipv6_list)
+
+    async def _send_underlay_ip_delta_if_changed(self, writer: asyncio.StreamWriter) -> None:
+        primary_v4 = self._registered_ipv4 or ""
+        primary_v6 = self._registered_ipv6 or ""
+        local_v4 = self._direct_bind_ipv4 or ""
+        local_v6 = self._direct_bind_ipv6 or ""
+        sec_v4_raw, sec_v6_raw = discover_secondary_system_addresses(
+            primary_ipv4=primary_v4 or local_v4,
+            primary_ipv6=primary_v6 or local_v6,
+        )
+        current_v4 = {a for a in sec_v4_raw if a != local_v4 and a != primary_v4}
+        current_v6 = {a for a in sec_v6_raw if a != local_v6 and a != primary_v6}
+        prev_v4 = getattr(self, "_advertised_secondary_ipv4", set())
+        prev_v6 = getattr(self, "_advertised_secondary_ipv6", set())
+        add_v4 = sorted(current_v4 - prev_v4)
+        remove_v4 = sorted(prev_v4 - current_v4)
+        add_v6 = sorted(current_v6 - prev_v6)
+        remove_v6 = sorted(prev_v6 - current_v6)
+        if not (add_v4 or remove_v4 or add_v6 or remove_v6):
+            return
+        fields: dict[str, str] = {}
+        if add_v4:
+            fields["Add-IPv4"] = ",".join(add_v4)
+        if remove_v4:
+            fields["Remove-IPv4"] = ",".join(remove_v4)
+        if add_v6:
+            fields["Add-IPv6"] = ",".join(add_v6)
+        if remove_v6:
+            fields["Remove-IPv6"] = ",".join(remove_v6)
+        writer.write(ControlMessage("UPDATE-UNDERLAY-IPS", fields).encode())
+        await writer.drain()
+        self._advertised_secondary_ipv4 = current_v4
+        self._advertised_secondary_ipv6 = current_v6
+        LOG.info(
+            "Sent UPDATE-UNDERLAY-IPS +v4=%s -v4=%s +v6=%s -v6=%s",
+            ",".join(add_v4) or "-",
+            ",".join(remove_v4) or "-",
+            ",".join(add_v6) or "-",
+            ",".join(remove_v6) or "-",
+        )
 
     def _configure_tunnel(self) -> None:
         self.tun.configure(
@@ -814,11 +950,12 @@ class Server:
             self._registered_ipv6 or "none",
         )
         overlay_ipv4, overlay_ipv6 = self._registration_overlays()
+        ipv4_csv, ipv6_csv = self._register_address_fields()
         writer.write(ControlMessage("REGISTER", {
             "Peer-ID": self.config.peer_id,
             "Device-Name": self.store.metadata("device_name", self.config.peer_id),
-            "IPv4": self._registered_ipv4 or "",
-            "IPv6": self._registered_ipv6 or "",
+            "IPv4": ipv4_csv,
+            "IPv6": ipv6_csv,
             "Mapped-IPv4-Port": str(self._registered_port_ipv4 or ""),
             "Mapped-IPv6-Port": str(self._registered_port_ipv6 or ""),
             "Local-IPv4": self._direct_bind_ipv4 or "",
@@ -860,6 +997,23 @@ class Server:
         )
         self._tasks.add(refresh_task)
         refresh_task.add_done_callback(self._tasks.discard)
+
+        async def watch_underlay_ips() -> None:
+            while True:
+                await asyncio.sleep(2)
+                if writer.is_closing():
+                    return
+                try:
+                    await self._send_underlay_ip_delta_if_changed(writer)
+                except (ConnectionError, OSError):
+                    return
+
+        underlay_watch_task = asyncio.create_task(
+            watch_underlay_ips(),
+            name="underlay-ip-watch",
+        )
+        self._tasks.add(underlay_watch_task)
+        underlay_watch_task.add_done_callback(self._tasks.discard)
 
         async def sync_coord_clock() -> None:
             for idx in range(3):
@@ -1416,12 +1570,13 @@ class Server:
             port,
         )
         overlay_ipv4, overlay_ipv6 = self._registration_overlays()
+        ipv4_csv, ipv6_csv = self._register_address_fields()
         try:
             self._coordinator_writer.write(ControlMessage("REGISTER", {
                 "Peer-ID": self.config.peer_id,
                 "Device-Name": self.store.metadata("device_name", self.config.peer_id),
-                "IPv4": self._registered_ipv4 or "",
-                "IPv6": self._registered_ipv6 or "",
+                "IPv4": ipv4_csv,
+                "IPv6": ipv6_csv,
                 "Mapped-IPv4-Port": str(self._registered_port_ipv4 or ""),
                 "Mapped-IPv6-Port": str(self._registered_port_ipv6 or ""),
                 "Local-IPv4": self._direct_bind_ipv4 or "",
@@ -1490,12 +1645,13 @@ class Server:
                 reason,
             )
             overlay_ipv4, overlay_ipv6 = self._registration_overlays()
+            ipv4_csv, ipv6_csv = self._register_address_fields()
             try:
                 self._coordinator_writer.write(ControlMessage("REGISTER", {
                     "Peer-ID": self.config.peer_id,
                     "Device-Name": self.store.metadata("device_name", self.config.peer_id),
-                    "IPv4": self._registered_ipv4 or "",
-                    "IPv6": self._registered_ipv6 or "",
+                    "IPv4": ipv4_csv,
+                    "IPv6": ipv6_csv,
                     "Mapped-IPv4-Port": str(self._registered_port_ipv4 or ""),
                     "Mapped-IPv6-Port": str(self._registered_port_ipv6 or ""),
                     "Local-IPv4": self._direct_bind_ipv4 or "",

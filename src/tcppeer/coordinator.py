@@ -447,7 +447,8 @@ class Coordinator:
                 obs_ver = 0
 
             if obs_ver == 6:
-                peer.declared_ipv6 = peer.observed_address
+                if not is_usable_ipv6(peer.declared_ipv6):
+                    peer.declared_ipv6 = peer.observed_address
                 if not peer.mapped_ipv6_port:
                     peer.mapped_ipv6_port = peer.observed_port
             elif obs_ver == 4:
@@ -483,6 +484,46 @@ class Coordinator:
             known.last_seen = int(time.time())
             self._persist(known)
             await self.send(peer.writer, "ENDPOINT-INFO", Address=peer.observed_address, Port=str(peer.observed_port))
+        elif message.command == "UPDATE-UNDERLAY-IPS":
+            remove_v4 = {e.strip() for e in (message.get("Remove-IPv4") or "").split(",") if e.strip()}
+            add_v4 = [e.strip() for e in (message.get("Add-IPv4") or "").split(",") if e.strip()]
+            remove_v6 = {
+                e.strip().split("%", 1)[0]
+                for e in (message.get("Remove-IPv6") or "").split(",")
+                if e.strip()
+            }
+            add_v6 = [
+                e.strip().split("%", 1)[0]
+                for e in (message.get("Add-IPv6") or "").split(",")
+                if e.strip()
+            ]
+            if remove_v4:
+                peer.secondary_ipv4 = [a for a in peer.secondary_ipv4 if a not in remove_v4]
+            for addr in add_v4:
+                if addr == peer.declared_ipv4 or addr in peer.secondary_ipv4:
+                    continue
+                try:
+                    parsed_v4 = ipaddress.IPv4Address(addr)
+                except ipaddress.AddressValueError:
+                    continue
+                if not parsed_v4.is_loopback and not parsed_v4.is_link_local and not parsed_v4.is_unspecified:
+                    peer.secondary_ipv4.append(addr)
+            if remove_v6:
+                peer.secondary_ipv6 = [a for a in peer.secondary_ipv6 if a not in remove_v6]
+            if is_usable_ipv6(peer.declared_ipv6):
+                for addr in add_v6:
+                    if addr != peer.declared_ipv6 and addr not in peer.secondary_ipv6 and is_usable_ipv6(addr):
+                        peer.secondary_ipv6.append(addr)
+            LOG.info(
+                "Peer %s updated underlay IPs: +v4=%s -v4=%s +v6=%s -v6=%s (sec_v4=%s sec_v6=%s)",
+                peer.peer_id,
+                ",".join(add_v4) or "-",
+                ",".join(sorted(remove_v4)) or "-",
+                ",".join(add_v6) or "-",
+                ",".join(sorted(remove_v6)) or "-",
+                ",".join(peer.secondary_ipv4) or "-",
+                ",".join(peer.secondary_ipv6) or "-",
+            )
         elif message.command == "PEER-INFO" and message.get("Action") == "List":
             await self._send_device_list(peer)
         elif message.command == "PEER-INFO" and message.get("Action") == "Client-Error":

@@ -20,6 +20,7 @@ COMMANDS = frozenset(
         "KEEPALIVE", "TPP-PING", "TPP-PONG", "IS-TCP-ALIVE?", "TCP-IS-ALIVE!",
         "TPAP-GET", "TPAP-REPLY",
         "BYE!", "BYE-ACK",
+        "UPDATE-UNDERLAY-IPS",
         "ERROR", "DISCONNECT",
     }
 )

@@ -546,9 +546,10 @@ class TcpPeerVpnService : VpnService() {
             "Endpoint discovery network=$physicalNetwork IPv4=${localIpv4.joinToString { it.hostAddress.orEmpty() }} " +
                 "IPv6=${localIpv6.joinToString { it.hostAddress?.substringBefore('%').orEmpty() }}$rawLinkFlags",
         )
+        activeLocalIpv6 = localIpv6.firstOrNull()?.hostAddress?.substringBefore('%')
         val coordinator = publishCoordinatorSocket(
             generation,
-            openCoordinator(config, localIpv6.isNotEmpty(), physicalNetwork),
+            openCoordinator(config, localIpv6.isNotEmpty(), physicalNetwork, localIpv6.firstOrNull()),
         )
         val controlInput = coordinator.getInputStream()
         val controlOutput = coordinator.getOutputStream()
@@ -685,6 +686,9 @@ class TcpPeerVpnService : VpnService() {
             return secIpv4.toList() to secIpv6.toList()
         }
 
+        var advertisedSecondaryIpv4: Set<String> = emptySet()
+        var advertisedSecondaryIpv6: Set<String> = emptySet()
+
         fun buildRegisterMessage(): ControlMessage {
             advertisedIpv4 = endpointIpv4?.address.orEmpty()
             advertisedIpv6 = endpointIpv6?.address.orEmpty()
@@ -702,13 +706,17 @@ class TcpPeerVpnService : VpnService() {
                 primaryIpv4 = advertisedIpv4.ifBlank { localIpv4Primary },
                 primaryIpv6 = advertisedIpv6.ifBlank { localIpv6Primary },
             )
+            val filteredSecIpv4 = secIpv4.filter { it != localIpv4Primary && it != advertisedIpv4 }
+            val filteredSecIpv6 = secIpv6.filter { it != localIpv6Primary && it != advertisedIpv6 }
+            advertisedSecondaryIpv4 = filteredSecIpv4.toSet()
+            advertisedSecondaryIpv6 = filteredSecIpv6.toSet()
             val ipv4List = buildList {
                 if (advertisedIpv4.isNotBlank()) add(advertisedIpv4)
-                secIpv4.filter { it != localIpv4Primary }.forEach(::add)
+                filteredSecIpv4.forEach(::add)
             }
             val ipv6List = buildList {
                 if (advertisedIpv6.isNotBlank()) add(advertisedIpv6)
-                secIpv6.filter { it != localIpv6Primary }.forEach(::add)
+                filteredSecIpv6.forEach(::add)
             }
             activeLocalIpv4 = localIpv4Address?.hostAddress
             activeLocalIpv6 = localIpv6Address?.hostAddress?.substringBefore('%')
@@ -729,6 +737,39 @@ class TcpPeerVpnService : VpnService() {
                 "IPv4-Port-Pool" to formatPortPool(ipv4PortPool),
                 "IPv6-Port-Pool" to formatPortPool(ipv6PortPool),
             ))
+        }
+
+        fun sendUnderlayIpDeltaIfChanged() {
+            val primaryV4 = advertisedIpv4.ifBlank { activeLocalIpv4.orEmpty() }
+            val primaryV6 = advertisedIpv6.ifBlank { activeLocalIpv6.orEmpty() }
+            val (curSecV4Raw, curSecV6Raw) = discoverSecondarySystemAddresses(
+                primaryIpv4 = primaryV4,
+                primaryIpv6 = primaryV6,
+            )
+            val currentSecV4 = curSecV4Raw.filter { it != activeLocalIpv4 && it != advertisedIpv4 }.toSet()
+            val currentSecV6 = curSecV6Raw.filter { it != activeLocalIpv6 && it != advertisedIpv6 }.toSet()
+            val addV4 = currentSecV4 - advertisedSecondaryIpv4
+            val removeV4 = advertisedSecondaryIpv4 - currentSecV4
+            val addV6 = currentSecV6 - advertisedSecondaryIpv6
+            val removeV6 = advertisedSecondaryIpv6 - currentSecV6
+            if (addV4.isEmpty() && removeV4.isEmpty() && addV6.isEmpty() && removeV6.isEmpty()) {
+                return
+            }
+            val fields = linkedMapOf<String, String>()
+            if (addV4.isNotEmpty()) fields["Add-IPv4"] = addV4.joinToString(",")
+            if (removeV4.isNotEmpty()) fields["Remove-IPv4"] = removeV4.joinToString(",")
+            if (addV6.isNotEmpty()) fields["Add-IPv6"] = addV6.joinToString(",")
+            if (removeV6.isNotEmpty()) fields["Remove-IPv6"] = removeV6.joinToString(",")
+            writeCoordinatorControl(controlOutput, ControlMessage("UPDATE-UNDERLAY-IPS", fields))
+            advertisedSecondaryIpv4 = currentSecV4
+            advertisedSecondaryIpv6 = currentSecV6
+            Log.i(
+                TAG,
+                "Sent UPDATE-UNDERLAY-IPS +v4=${addV4.joinToString(",").ifEmpty { "-" }} " +
+                    "-v4=${removeV4.joinToString(",").ifEmpty { "-" }} " +
+                    "+v6=${addV6.joinToString(",").ifEmpty { "-" }} " +
+                    "-v6=${removeV6.joinToString(",").ifEmpty { "-" }}"
+            )
         }
 
         fun registerCurrentEndpoints() {
@@ -1137,6 +1178,19 @@ class TcpPeerVpnService : VpnService() {
             val listInProgress = java.util.concurrent.atomic.AtomicBoolean(false)
             val listRequestedAt = java.util.concurrent.atomic.AtomicLong(0L)
             val devices = java.util.Collections.synchronizedList(mutableListOf<NetworkDevice>())
+            val underlayIpWatchJob = launch(Dispatchers.IO) {
+                while (isActive) {
+                    delay(2_000)
+                    try {
+                        sendUnderlayIpDeltaIfChanged()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        Log.w(TAG, "Failed to send UPDATE-UNDERLAY-IPs: ${e.message}")
+                        break
+                    }
+                }
+            }
             val coordinatorListRefreshJob = launch(Dispatchers.IO) {
                 while (isActive) {
                     if (!listInProgress.get()) {
@@ -1366,6 +1420,7 @@ class TcpPeerVpnService : VpnService() {
             }
             coordinatorControlJob.invokeOnCompletion { error ->
                 coordinatorListRefreshJob.cancel()
+                underlayIpWatchJob.cancel()
                 byeAckSignals.remove("coordinator")?.complete(Unit)
                 if (error != null && error !is CancellationException) {
                     // java.io blocking reads do not observe coroutine
@@ -2149,6 +2204,7 @@ class TcpPeerVpnService : VpnService() {
         config: VpnConfiguration,
         preferIpv6: Boolean,
         physicalNetwork: Network?,
+        preferredBindIpv6: Inet6Address? = null,
     ): Socket {
         val resolved = resolveCoordinatorAddresses(
             config, physicalNetwork,
@@ -2167,7 +2223,11 @@ class TcpPeerVpnService : VpnService() {
         val maxAttempts = 12
         addresses.forEach { address ->
             val family = if (address is Inet6Address) DirectFamily.IPV6 else DirectFamily.IPV4
-            val wildcard = if (address is Inet6Address) InetAddress.getByName("::") else InetAddress.getByName("0.0.0.0")
+            val wildcard = if (address is Inet6Address) {
+                preferredBindIpv6 ?: InetAddress.getByName("::")
+            } else {
+                InetAddress.getByName("0.0.0.0")
+            }
             for (attempt in 1..maxAttempts) {
                 val socket = OsTcpSocket(if (family == DirectFamily.IPV6) OsConstants.AF_INET6 else OsConstants.AF_INET)
                 inFlightSockets.add(socket)
@@ -2221,7 +2281,14 @@ class TcpPeerVpnService : VpnService() {
             (family == DirectFamily.IPV6 && it is Inet6Address) ||
                 (family == DirectFamily.IPV4 && it is Inet4Address)
         }
-        val wildcard = if (family == DirectFamily.IPV6) InetAddress.getByName("::") else InetAddress.getByName("0.0.0.0")
+        val preferredBindIpv6 = if (family == DirectFamily.IPV6) {
+            activeLocalIpv6?.let { runCatching { InetAddress.getByName(it) as? Inet6Address }.getOrNull() }
+        } else null
+        val wildcard = if (family == DirectFamily.IPV6) {
+            preferredBindIpv6 ?: InetAddress.getByName("::")
+        } else {
+            InetAddress.getByName("0.0.0.0")
+        }
         addresses.forEach { address ->
             for (attempt in 1..maxAttempts) {
                 val socket = OsTcpSocket(if (family == DirectFamily.IPV6) OsConstants.AF_INET6 else OsConstants.AF_INET)
