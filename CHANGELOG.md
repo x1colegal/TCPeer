@@ -2,6 +2,12 @@
 
 All notable changes to TCPeer are documented in this file.
 
+## [1.0-beta.140] - 2026-12-24
+
+### Fixed
+- Guard `preDirectControlLiveness` `writeCoordinatorControl` `PING` with `try/catch` (`break` on error) in `TcpPeerVpnService.kt` so an `ECONNRESET` during `BYE!` or session replacement no longer crashes the Android app.
+- Ensure coordinator only closes/cleans up stale replaced sessions without affecting the newly authenticated connection (`coordinator.py`).
+
 ## [1.0-beta.139] - 2026-12-24
 
 ### Added

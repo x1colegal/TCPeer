@@ -762,10 +762,14 @@ class TcpPeerVpnService : VpnService() {
             }
             while (true) {
                 delay(5_000)
-                writeCoordinatorControl(
-                    controlOutput,
-                    ControlMessage("PING", mapOf("T1" to System.currentTimeMillis().toString())),
-                )
+                try {
+                    writeCoordinatorControl(
+                        controlOutput,
+                        ControlMessage("PING", mapOf("T1" to System.currentTimeMillis().toString())),
+                    )
+                } catch (_: Throwable) {
+                    break
+                }
                 endpointMappingSockets.entries.forEach { (key, socket) ->
                     try {
                         TcpPeerProtocol.writeControl(socket.getOutputStream(), ControlMessage("PING"))

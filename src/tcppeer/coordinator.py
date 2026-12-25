@@ -289,7 +289,10 @@ class Coordinator:
             key = (network, peer_id)
             old = self.peers.get(key)
             if old is not None:
-                await self.send(old.writer, "DISCONNECT", Reason="replaced by a new connection")
+                try:
+                    await self.send(old.writer, "DISCONNECT", Reason="replaced by a new connection")
+                except (ConnectionError, OSError):
+                    pass
                 _close_with_reset(old.writer)
             peer = RegisteredPeer(network, peer_id, writer, observed_address, observed_port)
             self.peers[key] = peer
