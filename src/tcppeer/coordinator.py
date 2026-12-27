@@ -23,6 +23,7 @@ if __package__ in {None, ""}:
 from tcppeer.config import CoordinatorConfig, ConfigurationError
 from tcppeer.coordinator_state import CoordinatorStore
 from tcppeer.auth import proof_matches
+from tcppeer.edm import classify_mapping, format_port_guesses, parse_port_guesses, predict_ports
 from tcppeer.protocol import ControlMessage, ProtocolError, read_control
 from tcppeer.transport import is_usable_ipv6
 
@@ -57,6 +58,16 @@ class RegisteredPeer:
     ipv4_connect_ms: int | None = None
     ipv4_port_pool: list[tuple[int, int]] = field(default_factory=list)
     ipv6_port_pool: list[tuple[int, int]] = field(default_factory=list)
+    ipv4_port_guesses: tuple[int, ...] = ()
+    ipv6_port_guesses: tuple[int, ...] = ()
+    ipv4_mapping: str = ""
+    ipv6_mapping: str = ""
+    ipv4_inbound_policy: str = ""
+    ipv6_inbound_policy: str = ""
+    ipv4_inbound_probe_ms: int | None = None
+    ipv6_inbound_probe_ms: int | None = None
+    ipv4_inbound_probed_target: tuple[str, int] | None = None
+    ipv6_inbound_probed_target: tuple[str, int] | None = None
     registered: bool = False
 
 
@@ -121,13 +132,53 @@ class Coordinator:
         self._pool_cursor: dict[tuple[str, tuple[str, str, str]], dict[str, int]] = {}
         self._pair_candidate_cursor: dict[tuple[str, str, str], int] = {}
         self._last_pair_punch_at: dict[tuple[str, tuple[str, str, str]], float] = {}
+        self._pair_punch_failures: dict[tuple[str, str, str], int] = {}
         self._recent_peer_ports: dict[tuple[str, tuple[str, str]], dict[int, float]] = {}
         self._deferred_punch_tasks: dict[
             tuple[str, str, str], asyncio.Task[None]
         ] = {}
         self._client_writers: set[asyncio.StreamWriter] = set()
         self._bye_ack_events: dict[asyncio.StreamWriter, asyncio.Event] = {}
+        self._probe_port_v4: int = 0
+        self._probe_port_v6: int = 0
         self._stopping = False
+
+    async def _handle_probe_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        peer = writer.get_extra_info("peername")
+        if not peer:
+            _close_with_reset(writer)
+            return
+        observed_address = str(peer[0]).split("%", 1)[0]
+        observed_port = int(peer[1])
+        try:
+            parsed = ipaddress.ip_address(observed_address)
+            if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped is not None:
+                observed_address = str(parsed.ipv4_mapped)
+        except ValueError:
+            pass
+        try:
+            msg = await asyncio.wait_for(read_control(reader, self.config.max_message_size), timeout=5.0)
+            if msg.command == "ENDPOINT-QUERY":
+                await self.send(writer, "ENDPOINT-INFO", Address=observed_address, Port=str(observed_port))
+        except Exception:
+            pass
+        finally:
+            _close_with_reset(writer)
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    def _probe_port_for_address(self, address: str) -> int:
+        try:
+            ver = ipaddress.ip_address(address.split("%", 1)[0]).version
+        except ValueError:
+            ver = 4
+        if ver == 6 and self._probe_port_v6:
+            return self._probe_port_v6
+        if ver == 4 and self._probe_port_v4:
+            return self._probe_port_v4
+        return self._probe_port_v6 or self._probe_port_v4
 
     async def start(self) -> None:
         await self._start_admin_listener()
@@ -136,12 +187,26 @@ class Coordinator:
                 self.handle_client, self.config.listen_ipv6, self.config.port,
                 family=socket.AF_INET6,
             ))
+            probe6 = await asyncio.start_server(
+                self._handle_probe_client, self.config.listen_ipv6, 0,
+                family=socket.AF_INET6,
+            )
+            self._probe_port_v6 = int(probe6.sockets[0].getsockname()[1])
+            self.servers.append(probe6)
+            LOG.info("EIM/EDM probe listener (IPv6) on port %d", self._probe_port_v6)
         if self.config.listen_ipv4:
             try:
                 self.servers.append(await asyncio.start_server(
                     self.handle_client, self.config.listen_ipv4, self.config.port,
                     family=socket.AF_INET,
                 ))
+                probe4 = await asyncio.start_server(
+                    self._handle_probe_client, self.config.listen_ipv4, 0,
+                    family=socket.AF_INET,
+                )
+                self._probe_port_v4 = int(probe4.sockets[0].getsockname()[1])
+                self.servers.append(probe4)
+                LOG.info("EIM/EDM probe listener (IPv4) on port %d", self._probe_port_v4)
             except OSError:
                 await self.close()
                 raise
@@ -248,7 +313,12 @@ class Coordinator:
         try:
             auth = await read_control(reader, self.config.max_message_size)
             if auth.command == "ENDPOINT-QUERY":
-                await self.send(writer, "ENDPOINT-INFO", Address=observed_address, Port=str(observed_port))
+                ep_fields = {"Address": observed_address, "Port": str(observed_port)}
+                if self._probe_port_v4:
+                    ep_fields["Probe-Port-IPv4"] = str(self._probe_port_v4)
+                if self._probe_port_v6:
+                    ep_fields["Probe-Port-IPv6"] = str(self._probe_port_v6)
+                await self.send(writer, "ENDPOINT-INFO", **ep_fields)
                 last_pong = time.monotonic()
 
                 async def read_endpoint_query() -> None:
@@ -308,7 +378,12 @@ class Coordinator:
             self._persist(known)
             LOG.info("Peer %s authenticated on network %s from %s", peer_id, network, observed_address)
             await self.send(writer, "AUTH-OK", **{"Peer-ID": peer_id})
-            await self.send(writer, "ENDPOINT-INFO", Address=observed_address, Port=str(observed_port))
+            ep_fields = {"Address": observed_address, "Port": str(observed_port)}
+            if self._probe_port_v4:
+                ep_fields["Probe-Port-IPv4"] = str(self._probe_port_v4)
+            if self._probe_port_v6:
+                ep_fields["Probe-Port-IPv6"] = str(self._probe_port_v6)
+            await self.send(writer, "ENDPOINT-INFO", **ep_fields)
             last_pong = time.monotonic()
 
             async def read_authenticated() -> None:
@@ -334,6 +409,16 @@ class Coordinator:
             if peer is not None and self.peers.get((peer.network, peer.peer_id)) is peer:
                 del self.peers[(peer.network, peer.peer_id)]
                 self._punch_busy_until.pop((peer.network, peer.peer_id), None)
+                for pair in [k for k in self._pair_candidate_cursor if k[0] == peer.network and peer.peer_id in (k[1], k[2])]:
+                    self._pair_candidate_cursor.pop(pair, None)
+                for pair in [k for k in self._active_direct_sessions if k[0] == peer.network and peer.peer_id in (k[1], k[2])]:
+                    self._active_direct_sessions.pop(pair, None)
+                for pair in [k for k in self._last_local_punch if k[0] == peer.network and peer.peer_id in (k[1], k[2])]:
+                    self._last_local_punch.pop(pair, None)
+                failures_map = getattr(self, "_pair_punch_failures", None)
+                if failures_map is not None:
+                    for pair in [k for k in failures_map if k[0] == peer.network and peer.peer_id in (k[1], k[2])]:
+                        failures_map.pop(pair, None)
                 self._wake_deferred_punches(peer.network, peer.peer_id)
                 known = self.known_peers.get((peer.network, peer.peer_id))
                 if known is not None:
@@ -407,7 +492,20 @@ class Coordinator:
                 await self.send(peer.writer, "ERROR", Reason="invalid device name")
                 return
             peer.display_name = display_name
-            raw_ipv4_entries = [e.strip() for e in (message.get("IPv4") or "").split(",") if e.strip()]
+            clat_v4_net = ipaddress.IPv4Network("192.0.0.0/29")
+            raw_ipv4_entries = []
+            for e in (message.get("IPv4") or "").split(","):
+                addr = e.strip()
+                if not addr:
+                    continue
+                try:
+                    parsed_v4 = ipaddress.IPv4Address(addr)
+                except ipaddress.AddressValueError:
+                    continue
+                if parsed_v4 in clat_v4_net or parsed_v4.is_loopback or parsed_v4.is_link_local or parsed_v4.is_unspecified:
+                    LOG.info("Ignoring non-routable/CLAT IPv4 %s announced by %s", addr, peer.peer_id)
+                    continue
+                raw_ipv4_entries.append(addr)
             raw_ipv6_entries = [e.strip().split("%", 1)[0] for e in (message.get("IPv6") or "").split(",") if e.strip()]
             peer.declared_ipv4 = raw_ipv4_entries[0] if raw_ipv4_entries else ""
             peer.declared_ipv6 = raw_ipv6_entries[0] if raw_ipv6_entries else ""
@@ -471,6 +569,16 @@ class Coordinator:
                     pass
             peer.ipv4_port_pool = self._parse_port_pool(message.get("IPv4-Port-Pool"))
             peer.ipv6_port_pool = self._parse_port_pool(message.get("IPv6-Port-Pool"))
+            peer.ipv4_port_guesses = parse_port_guesses(message.get("IPv4-Port-Guesses"))
+            peer.ipv6_port_guesses = parse_port_guesses(message.get("IPv6-Port-Guesses"))
+            peer.ipv4_mapping = (message.get("IPv4-Mapping") or "").strip().upper()
+            peer.ipv6_mapping = (message.get("IPv6-Mapping") or "").strip().upper()
+            for pair in [k for k in self._pair_candidate_cursor if k[0] == peer.network and peer.peer_id in (k[1], k[2])]:
+                self._pair_candidate_cursor.pop(pair, None)
+            failures_map = getattr(self, "_pair_punch_failures", None)
+            if failures_map is not None:
+                for pair in [k for k in failures_map if k[0] == peer.network and peer.peer_id in (k[1], k[2])]:
+                    failures_map.pop(pair, None)
 
             known = self.known_peers[(peer.network, peer.peer_id)]
             known.display_name = display_name
@@ -485,9 +593,21 @@ class Coordinator:
             known.last_seen = int(time.time())
             self._persist(known)
             await self.send(peer.writer, "ENDPOINT-INFO", Address=peer.observed_address, Port=str(peer.observed_port))
+            self._schedule_inbound_probes(peer)
         elif message.command.upper() == "UPDATE-UNDERLAY-IPS":
             remove_v4 = {e.strip() for e in (message.get("Remove-IPv4") or "").split(",") if e.strip()}
-            add_v4 = [e.strip() for e in (message.get("Add-IPv4") or "").split(",") if e.strip()]
+            clat_v4_net = ipaddress.IPv4Network("192.0.0.0/29")
+            add_v4 = []
+            for e in (message.get("Add-IPv4") or "").split(","):
+                addr = e.strip()
+                if not addr:
+                    continue
+                try:
+                    if ipaddress.IPv4Address(addr) in clat_v4_net:
+                        continue
+                except ipaddress.AddressValueError:
+                    continue
+                add_v4.append(addr)
             remove_v6 = {
                 e.strip().split("%", 1)[0]
                 for e in (message.get("Remove-IPv6") or "").split(",")
@@ -658,12 +778,117 @@ class Coordinator:
                         self._active_direct_sessions[pair] = (self._pair_sessions(peer, target), time.monotonic())
                         self._last_local_punch.pop(pair, None)
                         self._pair_candidate_cursor.pop(pair, None)
+                        failures_map = getattr(self, "_pair_punch_failures", None)
+                        if failures_map is not None:
+                            failures_map.pop(pair, None)
                     LOG.info(
                         "Punch succeeded between %s and %s; released busy lease",
                         peer.peer_id, target_id,
                     )
+                    if target is not None and not target.writer.is_closing():
+                        try:
+                            await self.send(target.writer, "PUNCH-SUCCESS", **{"Peer-ID": peer.peer_id})
+                        except (ConnectionError, OSError):
+                            pass
                 else:
                     LOG.info("Punch succeeded for %s; released busy lease", peer.peer_id)
+                self._wake_deferred_punches(peer.network, peer.peer_id, target_id)
+        elif message.command == "PUNCH-FAILED":
+            target_id = message.get("Peer-ID") or peer.last_punch_peer or ""
+            reason = (message.get("Reason") or "").strip()
+            async with self._punch_lock:
+                peer_key = (peer.network, peer.peer_id)
+                target = self.peers.get((peer.network, target_id)) if target_id else None
+                pair = self._pair_key(peer, target) if target is not None else None
+                if target is not None and pair is not None:
+                    started_at = self._last_pair_punch_at.get(("punch", pair))
+                    peer_eff_ms = round((self._peer_effective_latency_ms(peer, "IPv4") or 0.0) * 2.0)
+                    target_eff_ms = round((self._peer_effective_latency_ms(target, "IPv4") or 0.0) * 2.0)
+                    max_c4_ms = max(peer_eff_ms, target_eff_ms)
+                    has_edm_guesses = bool(
+                        getattr(self, "_last_pair_family", {}).get(pair) == "IPv4"
+                        and (self._edm_port_info(peer, "IPv4")[2] or self._edm_port_info(target, "IPv4")[2])
+                    )
+                    if started_at is not None:
+                        floor_s = 4.5 if has_edm_guesses else 3.5
+                        cap_s = 7.0 if has_edm_guesses else 6.0
+                        min_wait = min(cap_s, max(floor_s, (max_c4_ms / 1000.0) + (2.0 if has_edm_guesses else 1.5)))
+                        elapsed = time.monotonic() - started_at
+                        if elapsed < min_wait:
+                            LOG.info(
+                                "Ignoring early PUNCH-FAILED from %s for %s (elapsed=%.2fs < min_wait=%.2fs, eff=%dms)",
+                                peer.peer_id, target_id, elapsed, min_wait, max_c4_ms,
+                            )
+                            return
+                backoff_s = 0.0
+                if pair is not None:
+                    failures_map = getattr(self, "_pair_punch_failures", None)
+                    if failures_map is None:
+                        failures_map = {}
+                        self._pair_punch_failures = failures_map
+                    failures = failures_map.get(pair, 0) + 1
+                    failures_map[pair] = failures
+                    backoff_s = min(8.0, 1.0 * max(0, failures - 1)) if getattr(self, "_last_pair_family", {}).get(pair) == "IPv4" else 0.0
+                if backoff_s > 0.0:
+                    cooldown_until = time.monotonic() + backoff_s
+                    self._punch_busy_until[peer_key] = cooldown_until
+                    if target_id:
+                        self._punch_busy_until[(peer.network, target_id)] = cooldown_until
+                else:
+                    self._punch_busy_until.pop(peer_key, None)
+                    if target_id:
+                        self._punch_busy_until.pop((peer.network, target_id), None)
+                if target_id:
+                    LOG.info(
+                        "Punch failed between %s and %s (%s); released busy lease (backoff=%.1fs)",
+                        peer.peer_id, target_id, reason or "no reason", backoff_s,
+                    )
+                    if target is not None and not target.writer.is_closing():
+                        forward_fields = {"Peer-ID": peer.peer_id}
+                        if reason:
+                            forward_fields["Reason"] = reason
+                        try:
+                            await self.send(target.writer, "PUNCH-FAILED", **forward_fields)
+                        except (ConnectionError, OSError):
+                            pass
+                else:
+                    LOG.info(
+                        "Punch failed for %s (%s); released busy lease",
+                        peer.peer_id, reason or "no reason",
+                    )
+                if backoff_s <= 0.0:
+                    self._wake_deferred_punches(peer.network, peer.peer_id, target_id)
+        elif message.command == "CONNECTION-DIED!!":
+            target_id = (message.get("Peer-ID") or peer.last_punch_peer or "").strip()
+            reason = (message.get("Reason") or "").strip()
+            async with self._punch_lock:
+                peer_key = (peer.network, peer.peer_id)
+                self._punch_busy_until.pop(peer_key, None)
+                if target_id:
+                    target_key = (peer.network, target_id)
+                    self._punch_busy_until.pop(target_key, None)
+                    target = self.peers.get(target_key)
+                    if target is not None:
+                        pair = self._pair_key(peer, target)
+                        self._active_direct_sessions.pop(pair, None)
+                        self._last_local_punch.pop(pair, None)
+                        failures_map = getattr(self, "_pair_punch_failures", None)
+                        if failures_map is not None:
+                            failures_map.pop(pair, None)
+                        forward_fields = {"Peer-ID": peer.peer_id}
+                        if reason:
+                            forward_fields["Reason"] = reason
+                        if not target.writer.is_closing():
+                            try:
+                                await self.send(target.writer, "CONNECTION-DIED!!", **forward_fields)
+                            except (ConnectionError, OSError):
+                                pass
+                    LOG.info(
+                        "CONNECTION-DIED!! from %s for %s (%s); cleared active session and notified peer",
+                        peer.peer_id, target_id, reason or "no reason",
+                    )
+                else:
+                    LOG.info("CONNECTION-DIED!! from %s (%s)", peer.peer_id, reason or "no reason")
                 self._wake_deferred_punches(peer.network, peer.peer_id, target_id)
         elif message.command == "BYE!":
             LOG.info("Peer %s (%s) sent BYE!; sending BYE-ACK and closing with RST", peer.peer_id, peer.network)
@@ -984,34 +1209,34 @@ class Coordinator:
             right_port,
             use_local_candidates,
         )
-        left_delay_ms, right_delay_ms = self._simultaneous_open_delays_ms(
-            left, right, use_local_candidates=use_local_candidates,
+        left_shift, right_shift = self._simultaneous_open_delays_ms(
+            left, right, family=family, use_local_candidates=use_local_candidates,
         )
         now_ms = int(time.time() * 1000)
-        fire_after_ms = max(600, left_delay_ms + 200, right_delay_ms + 200)
-        left_extra = self._peer_new_flow_extra_ms(left) if family == "IPv4" and not use_local_candidates else 0
-        right_extra = self._peer_new_flow_extra_ms(right) if family == "IPv4" and not use_local_candidates else 0
-        left_shift = min(1200, max(0, right_extra - left_extra))
-        right_shift = min(1200, max(0, left_extra - right_extra))
+        fire_after_ms = max(600, max(left_shift, right_shift) + 200)
         left_start = str(now_ms + fire_after_ms + left_shift)
         right_start = str(now_ms + fire_after_ms + right_shift)
+        left_policy = (left.ipv6_inbound_policy if family == "IPv6" else left.ipv4_inbound_policy) or "?"
+        right_policy = (right.ipv6_inbound_policy if family == "IPv6" else right.ipv4_inbound_policy) or "?"
+        left_lat = self._peer_effective_latency_ms(left, family)
+        right_lat = self._peer_effective_latency_ms(right, family)
         LOG.info(
-            "Punch sync %s (%sms, lport=%s, rport=%s, c4=%s, rtt=%s, extra=%sms, shift=+%sms) <-> %s (%sms, lport=%s, rport=%s, c4=%s, rtt=%s, extra=%sms, shift=+%sms) base=+%sms",
+            "Punch sync %s (policy=%s, lat=%sms, lport=%s, rport=%s, c4=%s, rtt=%s, shift=+%sms) <-> %s (policy=%s, lat=%sms, lport=%s, rport=%s, c4=%s, rtt=%s, shift=+%sms) base=+%sms",
             left.peer_id,
-            left_delay_ms,
+            left_policy,
+            round(left_lat) if left_lat is not None else "?",
             left_local_port,
             left_port,
             left.ipv4_connect_ms,
             round(self._peer_tcp_rtt_ms(left) or 0),
-            left_extra,
             left_shift,
             right.peer_id,
-            right_delay_ms,
+            right_policy,
+            round(right_lat) if right_lat is not None else "?",
             right_local_port,
             right_port,
             right.ipv4_connect_ms,
             round(self._peer_tcp_rtt_ms(right) or 0),
-            right_extra,
             right_shift,
             fire_after_ms,
         )
@@ -1023,7 +1248,23 @@ class Coordinator:
         lease_until = time.monotonic() + 13.0
         self._punch_busy_until[left_key] = lease_until
         self._punch_busy_until[right_key] = lease_until
-        await self.send(left.writer, "PUNCH-GO", **{
+        self._last_pair_punch_at[("punch", pair)] = time.monotonic()
+        last_families = getattr(self, "_last_pair_family", None)
+        if last_families is None:
+            last_families = {}
+            self._last_pair_family = last_families
+        if last_families.get(pair) != family:
+            # Switching families (e.g. IPv4/EDM -> IPv6/EIM) must never inherit
+            # failure backoff from the previous family.
+            failures_map = getattr(self, "_pair_punch_failures", None)
+            if failures_map is not None:
+                failures_map.pop(pair, None)
+            last_families[pair] = family
+        left_edm_info = ("LOCAL", 0, ()) if use_local_candidates else self._edm_port_info(left, family)
+        right_edm_info = ("LOCAL", 0, ()) if use_local_candidates else self._edm_port_info(right, family)
+        left_mapping, left_step, left_guesses = left_edm_info
+        right_mapping, right_step, right_guesses = right_edm_info
+        left_punch_fields = {
             "Peer-ID": right.peer_id, "Address": str(right_address),
             "Port": str(right_port), "Local-Port": str(left_local_port),
             "Family": family, "Start-Ms": left_start,
@@ -1036,8 +1277,15 @@ class Coordinator:
             # this value to retire that stale owner without treating repeated
             # PUNCH-GO messages from the same session as replacements.
             "Peer-Session": repr(right.connected_at),
-        })
-        await self.send(right.writer, "PUNCH-GO", **{
+        }
+        if not use_local_candidates:
+            left_punch_fields["Mapping"] = right_mapping
+            if right_step:
+                left_punch_fields["Port-Step"] = str(right_step)
+        if right_guesses:
+            left_punch_fields["Port-Guesses"] = format_port_guesses(right_guesses)
+        await self.send(left.writer, "PUNCH-GO", **left_punch_fields)
+        right_punch_fields = {
             "Peer-ID": left.peer_id, "Address": str(left_address),
             "Port": str(left_port), "Local-Port": str(right_local_port),
             "Family": family, "Start-Ms": right_start,
@@ -1045,7 +1293,67 @@ class Coordinator:
             "Traversal": traversal,
             "Path": "Local" if use_local_candidates else "Public",
             "Peer-Session": repr(left.connected_at),
-        })
+        }
+        if not use_local_candidates:
+            right_punch_fields["Mapping"] = left_mapping
+            if left_step:
+                right_punch_fields["Port-Step"] = str(left_step)
+        if left_guesses:
+            right_punch_fields["Port-Guesses"] = format_port_guesses(left_guesses)
+        await self.send(right.writer, "PUNCH-GO", **right_punch_fields)
+
+    @classmethod
+    def _edm_port_guesses(cls, peer: RegisteredPeer, family: str) -> tuple[int, ...]:
+        return cls._edm_port_info(peer, family)[2]
+
+    @staticmethod
+    def _edm_port_info(peer: RegisteredPeer, family: str) -> tuple[str, int, tuple[int, ...]]:
+        """Return (mapping, step, guesses) for *peer*, distinguishing EIM / predictable EDM / unpredictable EDM."""
+        mapping = (
+            getattr(peer, "ipv6_mapping", "")
+            if family == "IPv6"
+            else getattr(peer, "ipv4_mapping", "")
+        )
+        pool = (
+            getattr(peer, "ipv6_port_pool", ())
+            if family == "IPv6"
+            else getattr(peer, "ipv4_port_pool", ())
+        )
+        detected = mapping or classify_mapping(pool)
+        samples = sorted(pub for _loc, pub in pool if 1 <= pub <= 65535)
+        pool_mapping = classify_mapping(pool)
+        # Skip EDM guesses for port-preserving EIM (e.g. LTE IPv6 7444->7444) or
+        # when the pool has no predictable sequential step (e.g. notebook EIM).
+        # Do NOT skip when the pool itself shows rewritten sequential ports
+        # (e.g. Shopping Wi-Fi 5001..5005), because Address-Dependent Mapping (ADM)
+        # looks like EIM against two ports on the SAME coordinator IP yet allocates
+        # +1 ports for a different peer IP.
+        if detected == "EIM" and pool_mapping != "EDM-PREDICTABLE":
+            LOG.info(
+                "Skipping EDM Port-Guesses for %s (%s): mapping=EIM pool_mapping=%s pool=%s",
+                peer.peer_id, family, pool_mapping, pool,
+            )
+            return "EIM", 0, ()
+        prediction = predict_ports(samples) if len(pool) >= 3 else None
+        if prediction is not None:
+            step = prediction.step
+            explicit = (
+                getattr(peer, "ipv6_port_guesses", ())
+                if family == "IPv6"
+                else getattr(peer, "ipv4_port_guesses", ())
+            )
+            guesses = explicit or prediction.guesses
+            effective_label = "ADM-PREDICTABLE" if detected == "EIM" else "EDM-PREDICTABLE"
+            LOG.info(
+                "EDM check peer=%s family=%s mapping=%s predictable=yes step=%+d pool=%s guesses=%s",
+                peer.peer_id, family, effective_label, step, pool, guesses,
+            )
+            return effective_label, step, guesses
+        LOG.info(
+            "EDM check peer=%s family=%s mapping=%s predictable=no step=0 pool=%s guesses=()",
+            peer.peer_id, family, detected if detected != "UNKNOWN" else "EIM-OR-RANDOM", pool,
+        )
+        return detected if detected != "UNKNOWN" else "EIM-OR-RANDOM", 0, ()
 
     @staticmethod
     def _peer_ports_ready(peer: RegisteredPeer, *, expected: int = 8, grace_seconds: float = 15.0) -> bool:
@@ -1138,37 +1446,187 @@ class Coordinator:
         ctrl_rtt = cls._peer_tcp_rtt_ms(peer)
         if ctrl_rtt is None:
             return 0
+        # Ignore TCP SYN retransmission spikes (e.g. 3179ms when RTT is 159ms);
+        # shifting the remote peer by +1200ms breaks Simultaneous-Open timing on IPv4.
+        if peer.ipv4_connect_ms > max(1200, round(ctrl_rtt) * 4):
+            return 0
         extra = peer.ipv4_connect_ms - round(ctrl_rtt)
-        return extra if extra > 40 else 0
+        return min(400, extra) if extra > 40 else 0
 
-    @staticmethod
+    def _schedule_inbound_probes(self, peer: RegisteredPeer) -> None:
+        """Probe peer's mapped ports with unsolicited SYNs to detect DROP vs RST vs OPEN."""
+        tasks = getattr(self, "_inbound_probe_tasks", None)
+        if tasks is None:
+            tasks = set()
+            self._inbound_probe_tasks = tasks
+        for family in ("IPv4", "IPv6"):
+            ip = peer.declared_ipv6 if family == "IPv6" else peer.declared_ipv4
+            if not ip:
+                continue
+            try:
+                parsed = ipaddress.ip_address(ip)
+            except ValueError:
+                continue
+            if family == "IPv4":
+                if not parsed.is_global or parsed in ipaddress.IPv4Network("192.0.0.0/29"):
+                    continue
+                port = (
+                    peer.ipv4_port_pool[0][1]
+                    if peer.ipv4_port_pool
+                    else (peer.mapped_ipv4_port or 0)
+                )
+                prev_target = peer.ipv4_inbound_probed_target
+            else:
+                if not parsed.is_global:
+                    continue
+                port = (
+                    peer.ipv6_port_pool[0][1]
+                    if peer.ipv6_port_pool
+                    else (peer.mapped_ipv6_port or 0)
+                )
+                prev_target = peer.ipv6_inbound_probed_target
+            if not (1 <= port <= 65535):
+                continue
+            target = (str(parsed), int(port))
+            if target == prev_target:
+                continue
+            if family == "IPv4":
+                peer.ipv4_inbound_probed_target = target
+            else:
+                peer.ipv6_inbound_probed_target = target
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                continue
+            task = loop.create_task(self._probe_inbound_policy(peer, family, target[0], target[1]))
+            tasks.add(task)
+            task.add_done_callback(tasks.discard)
+
+    async def _probe_inbound_policy(
+        self,
+        peer: RegisteredPeer,
+        family: str,
+        address: str,
+        port: int,
+        timeout: float = 1.2,
+    ) -> str:
+        """Send an unsolicited TCP SYN to (address, port) and classify DROP / RST / OPEN."""
+        started = time.monotonic()
+        policy = ""
+        writer: asyncio.StreamWriter | None = None
+        try:
+            _reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(address, port),
+                timeout=timeout,
+            )
+            policy = "OPEN"
+        except ConnectionRefusedError:
+            policy = "RST"
+        except (asyncio.TimeoutError, TimeoutError):
+            policy = "DROP"
+        except OSError:
+            policy = ""
+        finally:
+            if writer is not None:
+                writer.close()
+                try:
+                    await asyncio.wait_for(writer.wait_closed(), timeout=0.3)
+                except Exception:
+                    pass
+        elapsed_ms = max(1, round((time.monotonic() - started) * 1000))
+        current = self.peers.get((peer.network, peer.peer_id))
+        target = (address, port)
+        if current is peer:
+            if family == "IPv4" and peer.ipv4_inbound_probed_target == target:
+                peer.ipv4_inbound_policy = policy
+                peer.ipv4_inbound_probe_ms = elapsed_ms
+            elif family == "IPv6" and peer.ipv6_inbound_probed_target == target:
+                peer.ipv6_inbound_policy = policy
+                peer.ipv6_inbound_probe_ms = elapsed_ms
+        LOG.info(
+            "Inbound SYN probe peer=%s family=%s target=%s:%d policy=%s elapsed=%dms",
+            peer.peer_id, family, address, port, policy or "UNKNOWN", elapsed_ms,
+        )
+        return policy
+
+    @classmethod
+    def _peer_effective_latency_ms(cls, peer: RegisteredPeer, family: str) -> float | None:
+        """Estimate one-way latency (ms) to the coordinator, including IPv4 new-flow cost."""
+        ctrl_rtt = cls._peer_tcp_rtt_ms(peer)
+        one_way_rtt = (ctrl_rtt / 2.0) if ctrl_rtt is not None else None
+        if family == "IPv4" and peer.ipv4_connect_ms is not None:
+            # Ignore TCP SYN retransmission spikes (e.g. 3179ms when RTT is 159ms).
+            if ctrl_rtt is None or peer.ipv4_connect_ms <= max(1200, round(ctrl_rtt) * 4):
+                one_way_c4 = peer.ipv4_connect_ms / 2.0
+                return max(one_way_rtt, one_way_c4) if one_way_rtt is not None else one_way_c4
+        return one_way_rtt
+
+    @classmethod
     def _simultaneous_open_delays_ms(
+        cls,
         left: RegisteredPeer,
         right: RegisteredPeer,
         *,
+        family: str = "IPv4",
         use_local_candidates: bool = False,
     ) -> tuple[int, int]:
-        """Stagger SYN start so the server/desktop NAT opens before a CGNAT client.
+        """Return (left_shift_ms, right_shift_ms) relative to base start time.
 
-        When a CGNAT peer sends its SYN before the residential router opens its
-        outbound pinhole, the router replies with RST; CGNATs can taint that
-        four-tuple's conntrack entry and drop the retried session seconds later.
-        Local LAN punches bypass NAT/CGNAT and use equal delays on both sides.
+        Uses coordinator-measured unsolicited-SYN policy (OPEN / DROP / RST) and
+        one-way latency so that:
+        1. Against an OPEN peer, the non-OPEN peer initiates first (clean handshake).
+        2. Between RST and DROP peers, the RST peer opens its outbound NAT entry
+           first; any early SYN hitting DROP is silently dropped without poisoning.
+        3. Between symmetric peers (e.g. RST/RST or DROP/DROP), the faster peer
+           waits by the latency difference so both SYNs arrive simultaneously.
         """
         if use_local_candidates:
-            return (350, 350)
+            return (0, 0)
 
+        left_policy = (
+            getattr(left, "ipv6_inbound_policy", "")
+            if family == "IPv6"
+            else getattr(left, "ipv4_inbound_policy", "")
+        )
+        right_policy = (
+            getattr(right, "ipv6_inbound_policy", "")
+            if family == "IPv6"
+            else getattr(right, "ipv4_inbound_policy", "")
+        )
+        left_lat = cls._peer_effective_latency_ms(left, family)
+        right_lat = cls._peer_effective_latency_ms(right, family)
+
+        # 1. OPEN vs non-OPEN: non-OPEN initiates first.
+        if (left_policy == "OPEN") != (right_policy == "OPEN"):
+            if left_policy == "OPEN":
+                return (250, 0)
+            return (0, 250)
+
+        # 2. RST vs DROP: RST peer opens its outbound pinhole first.
+        if {left_policy, right_policy} == {"RST", "DROP"}:
+            rst_lat = left_lat if left_policy == "RST" else right_lat
+            drop_lat = right_lat if left_policy == "RST" else left_lat
+            delta = round(rst_lat - drop_lat) if (rst_lat is not None and drop_lat is not None) else 0
+            stagger = min(450, max(150, 250 + delta))
+            return (0, stagger) if left_policy == "RST" else (stagger, 0)
+
+        # 3. Symmetric (or unknown): delay the faster peer so SYNs meet in flight.
+        if left_lat is not None and right_lat is not None and abs(left_lat - right_lat) > 15.0:
+            diff = min(300, round(abs(left_lat - right_lat)))
+            return (diff, 0) if left_lat < right_lat else (0, diff)
+
+        # 4. Fallback tie-breaker when policies and latencies are unavailable/equal.
         left_is_server = left.role.strip().lower() == "server"
         right_is_server = right.role.strip().lower() == "server"
         if left_is_server != right_is_server:
-            return (350, 550) if left_is_server else (550, 350)
+            return (0, 200) if left_is_server else (200, 0)
 
         left_is_android = left.platform.strip().lower() == "android"
         right_is_android = right.platform.strip().lower() == "android"
         if left_is_android != right_is_android:
-            return (550, 350) if left_is_android else (350, 550)
+            return (200, 0) if left_is_android else (0, 200)
 
-        return (350, 550) if left.peer_id <= right.peer_id else (550, 350)
+        return (0, 200) if left.peer_id <= right.peer_id else (200, 0)
 
     async def _retry_deferred_punch(
         self,
@@ -1416,7 +1874,7 @@ class Coordinator:
                 parsed = ipaddress.IPv4Address(addr)
             except ipaddress.AddressValueError:
                 return False
-            return not parsed.is_loopback and not parsed.is_link_local and not parsed.is_unspecified
+            return parsed.is_global
 
         def _peer_groups(p: RegisteredPeer) -> tuple[list[str], list[str]]:
             prims: list[str] = []

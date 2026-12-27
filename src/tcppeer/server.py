@@ -40,6 +40,7 @@ from tcppeer.address_negotiation import (
 from tcppeer.config import ConfigurationError, ServerConfig
 from tcppeer.auth import authentication_proof, proof_matches
 from tcppeer.dns import discover_upstream_dns
+from tcppeer.edm import classify_endpoint_mapping, classify_mapping, format_port_guesses, parse_port_guesses, predict_ports
 from tcppeer.exit_node import ExitNodeFirewall
 from tcppeer.packet import (
     PD_MULTICAST_IID,
@@ -230,7 +231,8 @@ def discover_secondary_system_addresses(
     primary_ipv6: str = "",
 ) -> tuple[list[str], list[str]]:
     """Return non-link-local IPv4/IPv6 addresses from non-primary interfaces."""
-    skip_prefixes = ("lo", "tun", "tap", "dummy", "tcppeer")
+    skip_prefixes = ("lo", "tun", "tap", "dummy", "tcppeer", "v4-", "clat", "tailscale", "wg", "docker", "veth", "virbr", "br-")
+    clat_net = ipaddress.IPv4Network("192.0.0.0/29")
     v4_by_iface: dict[str, list[str]] = {}
     v6_by_iface: dict[str, list[str]] = {}
     primary_v4_ifaces: set[str] = set()
@@ -249,7 +251,7 @@ def discover_secondary_system_addresses(
                 parsed = ipaddress.IPv4Address(candidate)
             except (OSError, ValueError):
                 continue
-            if parsed.is_loopback or parsed.is_link_local or parsed.is_multicast or parsed.is_unspecified:
+            if parsed.is_loopback or parsed.is_link_local or parsed.is_multicast or parsed.is_unspecified or parsed in clat_net:
                 continue
             if primary_ipv4 and candidate == primary_ipv4:
                 primary_v4_ifaces.add(name)
@@ -410,7 +412,9 @@ class Server:
         self._registered_port_ipv4: int | None = config.direct_port if self._registered_ipv4 else None
         self._registered_port_ipv6: int | None = config.direct_port if self._registered_ipv6 else None
         self._direct_candidates: dict[tuple[socket.AddressFamily, int], socket.socket] = {}
+        self._pool_listeners: dict[tuple[socket.AddressFamily, int], asyncio.Server] = {}
         self._direct_connect_tasks: dict[str, asyncio.Task] = {}
+        self._active_edm_peers: set[str] = set()
         self._direct_connect_peer_sessions: dict[str, str] = {}
         self._direct_target_endpoints: dict[tuple[str, int], str] = {}
         self._direct_adoption_lock = asyncio.Lock()
@@ -453,6 +457,103 @@ class Server:
 
     def _registration_overlays(self) -> tuple[str, str]:
         return str(self._active_server_ipv4), str(self._active_server_ipv6)
+
+    async def _probe_mapping_behavior(
+        self,
+        family: socket.AddressFamily,
+        pool: list[tuple[int, int]],
+    ) -> str:
+        """Probe the SAME local port against coordinator's ephemeral Probe-Port to test real EIM vs EDM."""
+        if not pool:
+            return classify_mapping(pool)
+        local_port, first_public = pool[0]
+        alt_port = int(
+            getattr(self, "_coord_probe_port_v6" if family == socket.AF_INET6 else "_coord_probe_port_v4", 0) or 0
+        )
+        if not alt_port or alt_port == self.config.coordinator_port:
+            return classify_mapping(pool)
+        try:
+            endpoint = await self._query_public_endpoint_on_port(family, local_port, alt_port)
+        except Exception as exc:
+            LOG.warning(
+                "EIM/EDM probe (%s) against coord:%s failed (%s); falling back to pool classification",
+                "IPv6" if family == socket.AF_INET6 else "IPv4", alt_port, exc,
+            )
+            return classify_mapping(pool)
+        if endpoint is None:
+            LOG.warning(
+                "EIM/EDM probe (%s) against coord:%s returned no endpoint; falling back to pool classification",
+                "IPv6" if family == socket.AF_INET6 else "IPv4", alt_port,
+            )
+            return classify_mapping(pool)
+        _addr, second_public = endpoint
+        result = classify_endpoint_mapping([first_public, second_public], pool=pool)
+        LOG.info(
+            "EIM/EDM probe (%s): local_port=%s -> coord:%s=%s, coord:%s=%s => %s",
+            "IPv6" if family == socket.AF_INET6 else "IPv4",
+            local_port,
+            self.config.coordinator_port,
+            first_public,
+            alt_port,
+            second_public,
+            result,
+        )
+        return result
+
+    async def _query_public_endpoint_on_port(
+        self,
+        family: socket.AddressFamily,
+        local_port: int,
+        remote_port: int,
+    ) -> tuple[str, int] | None:
+        loop = asyncio.get_running_loop()
+        local_address = self._direct_bind_ipv6 if family == socket.AF_INET6 else self._direct_bind_ipv4
+        if not local_address:
+            local_address = "::" if family == socket.AF_INET6 else "0.0.0.0"
+        infos = await loop.getaddrinfo(
+            self.config.coordinator_address,
+            remote_port,
+            family=family,
+            type=socket.SOCK_STREAM,
+        )
+        for addr_family, socktype, proto, _canon, sockaddr in infos:
+            sock = socket.socket(addr_family, socktype, proto)
+            sock.setblocking(False)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if hasattr(socket, "SO_REUSEPORT"):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            writer = None
+            try:
+                sock.bind((local_address, local_port))
+                await asyncio.wait_for(loop.sock_connect(sock, sockaddr), timeout=3.0)
+                reader, writer = await asyncio.open_connection(sock=sock)
+                writer.write(ControlMessage("ENDPOINT-QUERY", {}).encode())
+                await writer.drain()
+                reply = await asyncio.wait_for(read_control(reader), timeout=3.0)
+                if reply.command == "ENDPOINT-INFO":
+                    addr = reply.get("Address") or ""
+                    port = int(reply.get("Port") or 0)
+                    if addr and 1 <= port <= 65535:
+                        return addr, port
+                return None
+            except Exception:
+                sock.close()
+                if writer is not None:
+                    _close_with_reset(writer)
+                continue
+            finally:
+                if writer is not None:
+                    _close_with_reset(writer)
+                    await asyncio.gather(writer.wait_closed(), return_exceptions=True)
+        return None
+
+    @staticmethod
+    def _port_guesses_header(pool: list[tuple[int, int]]) -> str:
+        if classify_mapping(pool) == "EIM":
+            return ""
+        samples = sorted(mapped for _local, mapped in pool if 1 <= mapped <= 65535)
+        prediction = predict_ports(samples)
+        return format_port_guesses(prediction.guesses) if prediction is not None else ""
 
     def _register_address_fields(self) -> tuple[str, str]:
         primary_v4 = self._registered_ipv4 or ""
@@ -710,6 +811,11 @@ class Server:
                     family=family, reuse_port=True,
                     limit=DIRECT_STREAM_BUFFER_LIMIT,
                 )
+                pool_listeners = getattr(self, "_pool_listeners", None)
+                if pool_listeners is None:
+                    pool_listeners = {}
+                    self._pool_listeners = pool_listeners
+                pool_listeners[(family, port)] = listener
                 self._listeners.append(listener)
                 if port == self._direct_port_for(family):
                     self._family_listeners[family] = listener
@@ -927,6 +1033,8 @@ class Server:
         observed = await read_control(reader)
         if observed.command != "ENDPOINT-INFO":
             raise ProtocolError("coordinator did not report the observed endpoint")
+        self._coord_probe_port_v4 = int(observed.get("Probe-Port-IPv4") or 0) if (observed.get("Probe-Port-IPv4") or "").isdigit() else 0
+        self._coord_probe_port_v6 = int(observed.get("Probe-Port-IPv6") or 0) if (observed.get("Probe-Port-IPv6") or "").isdigit() else 0
         observed_address = observed.get("Address") or ""
         try:
             observed_version = ipaddress.ip_address(observed_address).version
@@ -978,6 +1086,10 @@ class Server:
         )
         overlay_ipv4, overlay_ipv6 = self._registration_overlays()
         ipv4_csv, ipv6_csv = self._register_address_fields()
+        ipv4_mapping = await self._probe_mapping_behavior(socket.AF_INET, self._ipv4_port_pool)
+        ipv6_mapping = await self._probe_mapping_behavior(socket.AF_INET6, self._ipv6_port_pool)
+        self._ipv4_mapping = ipv4_mapping
+        self._ipv6_mapping = ipv6_mapping
         writer.write(ControlMessage("REGISTER", {
             "Peer-ID": self.config.peer_id,
             "Device-Name": self.store.metadata("device_name", self.config.peer_id),
@@ -996,6 +1108,10 @@ class Server:
             "IPv4-Connect-Ms": str(self._ipv4_connect_ms or ""),
             "IPv4-Port-Pool": self._format_port_pool(self._ipv4_port_pool),
             "IPv6-Port-Pool": self._format_port_pool(self._ipv6_port_pool),
+            "IPv4-Port-Guesses": self._port_guesses_header(self._ipv4_port_pool),
+            "IPv6-Port-Guesses": self._port_guesses_header(self._ipv6_port_pool),
+            "IPv4-Mapping": ipv4_mapping,
+            "IPv6-Mapping": ipv6_mapping,
         }).encode())
         if self.config.target_peer:
             writer.write(ControlMessage("PUNCH-READY", {"Peer-ID": self.config.target_peer}).encode())
@@ -1071,6 +1187,66 @@ class Server:
                 await writer.drain()
             elif message.command == "PONG":
                 self._record_coord_pong(message)
+            elif message.command == "PUNCH-SUCCESS":
+                peer_id = message.get("Peer-ID") or ""
+                if peer_id:
+                    LOG.info("Coordinator forwarded PUNCH-SUCCESS from peer %s", peer_id)
+            elif message.command == "CONNECTION-DIED!!":
+                peer_id = (message.get("Peer-ID") or "").strip()
+                reason = (message.get("Reason") or "").strip()
+                if peer_id:
+                    LOG.warning(
+                        "Coordinator forwarded CONNECTION-DIED!! from %s (%s); closing stale direct socket",
+                        peer_id, reason or "no reason",
+                    )
+                    stale = self.direct_writers.pop(peer_id, None)
+                    stale_family = socket.AF_INET
+                    if stale is not None:
+                        stale_sock = stale.get_extra_info("socket")
+                        if stale_sock is not None and stale_sock.family in (socket.AF_INET, socket.AF_INET6):
+                            stale_family = stale_sock.family
+                    self._direct_owner_tokens.pop(peer_id, None)
+                    self._direct_owner_keys.pop(peer_id, None)
+                    self._direct_owner_peer_sessions.pop(peer_id, None)
+                    self._direct_owner_committed.discard(peer_id)
+                    prev_task = self._direct_connect_tasks.pop(peer_id, None)
+                    self._direct_connect_peer_sessions.pop(peer_id, None)
+                    if prev_task is not None and not prev_task.done():
+                        prev_task.cancel()
+                    self.store.update_peer(peer_id, transport="-", endpoint=None)
+                    if stale is not None:
+                        peer_sock_addr = stale.get_extra_info("peername")
+                        if peer_sock_addr and len(peer_sock_addr) >= 2:
+                            rst_map = getattr(self, "_last_rst_endpoints", None)
+                            if rst_map is None:
+                                rst_map = {}
+                                self._last_rst_endpoints = rst_map
+                            rst_map[peer_id] = (str(peer_sock_addr[0]).split("%", 1)[0], int(peer_sock_addr[1]), stale_family)
+                        _close_with_reset(stale)
+                    self._advance_port_pool_offset(stale_family, "connection-died")
+                    asyncio.create_task(self._rotate_direct_port(stale_family, "connection-died"))
+                    if not writer.is_closing():
+                        writer.write(ControlMessage("PUNCH-READY", {"Peer-ID": peer_id}).encode())
+                        await writer.drain()
+            elif message.command == "PUNCH-FAILED":
+                peer_id = message.get("Peer-ID") or ""
+                reason = (message.get("Reason") or "").strip()
+                if peer_id and peer_id in getattr(self, "_active_edm_peers", ()):
+                    LOG.info(
+                        "Ignoring remote PUNCH-FAILED for %s while local EDM race is still active (%s)",
+                        peer_id,
+                        reason or "no reason",
+                    )
+                else:
+                    previous = self._direct_connect_tasks.pop(peer_id, None) if peer_id else None
+                    if previous is not None and not previous.done():
+                        LOG.info(
+                            "Cancelling direct-connect for %s after remote PUNCH-FAILED (%s)",
+                            peer_id,
+                            reason or "no reason",
+                        )
+                        previous.cancel()
+                        self._direct_connect_peer_sessions.pop(peer_id, None)
             elif message.command == "PUNCH-GO":
                 peer_id = message.get("Peer-ID") or "unknown"
                 if not self._prepare_owner_for_peer_session(
@@ -1617,6 +1793,10 @@ class Server:
                 "IPv4-Connect-Ms": str(self._ipv4_connect_ms or ""),
                 "IPv4-Port-Pool": self._format_port_pool(self._ipv4_port_pool),
                 "IPv6-Port-Pool": self._format_port_pool(self._ipv6_port_pool),
+                "IPv4-Port-Guesses": self._port_guesses_header(self._ipv4_port_pool),
+                "IPv6-Port-Guesses": self._port_guesses_header(self._ipv6_port_pool),
+                "IPv4-Mapping": getattr(self, "_ipv4_mapping", "") or classify_mapping(self._ipv4_port_pool),
+                "IPv6-Mapping": getattr(self, "_ipv6_mapping", "") or classify_mapping(self._ipv6_port_pool),
             }).encode())
             await self._coordinator_writer.drain()
         except (ConnectionError, OSError):
@@ -1636,30 +1816,30 @@ class Server:
                     old_candidate.close()
                 except OSError:
                     pass
-            old_listener = self._family_listeners.pop(family, None)
-            if old_listener is not None:
-                old_listener.close()
-                await asyncio.gather(old_listener.wait_closed(), return_exceptions=True)
-                if old_listener in self._listeners:
-                    self._listeners.remove(old_listener)
-            observed = await self._query_observed_endpoint(family, ephemeral=True)
-            if observed is None:
-                return
-            address, port = observed
             if family == socket.AF_INET6:
-                self._registered_ipv6, self._registered_port_ipv6 = address, port
                 bind_addr = self._direct_bind_ipv6 or "::"
+                address = self._registered_ipv6 or ""
+                port = self._registered_port_ipv6 or 0
             else:
-                self._registered_ipv4, self._registered_port_ipv4 = address, port
                 bind_addr = self._direct_bind_ipv4 or "0.0.0.0"
+                address = self._registered_ipv4 or ""
+                port = self._registered_port_ipv4 or 0
             new_port = self._direct_port_for(family)
-            listener = await asyncio.start_server(
-                self._accept_direct, bind_addr, new_port,
-                family=family, reuse_port=True,
-                limit=DIRECT_STREAM_BUFFER_LIMIT,
-            )
-            self._family_listeners[family] = listener
-            self._listeners.append(listener)
+            pool_listeners = getattr(self, "_pool_listeners", None)
+            if pool_listeners is None:
+                pool_listeners = {}
+                self._pool_listeners = pool_listeners
+            if (family, new_port) not in pool_listeners:
+                listener = await asyncio.start_server(
+                    self._accept_direct, bind_addr, new_port,
+                    family=family, reuse_port=True,
+                    limit=DIRECT_STREAM_BUFFER_LIMIT,
+                )
+                pool_listeners[(family, new_port)] = listener
+                self._family_listeners[family] = listener
+                self._listeners.append(listener)
+            else:
+                self._family_listeners[family] = pool_listeners[(family, new_port)]
             self._prepare_direct_candidates(family, new_port)
             self._last_port_rotate_at[family] = time.monotonic()
             LOG.info(
@@ -1692,6 +1872,10 @@ class Server:
                     "IPv4-Connect-Ms": str(self._ipv4_connect_ms or ""),
                     "IPv4-Port-Pool": self._format_port_pool(self._ipv4_port_pool),
                     "IPv6-Port-Pool": self._format_port_pool(self._ipv6_port_pool),
+                    "IPv4-Port-Guesses": self._port_guesses_header(self._ipv4_port_pool),
+                    "IPv6-Port-Guesses": self._port_guesses_header(self._ipv6_port_pool),
+                    "IPv4-Mapping": getattr(self, "_ipv4_mapping", "") or classify_mapping(self._ipv4_port_pool),
+                    "IPv6-Mapping": getattr(self, "_ipv6_mapping", "") or classify_mapping(self._ipv6_port_pool),
                 }).encode())
                 await self._coordinator_writer.drain()
             except (ConnectionError, OSError):
@@ -1804,9 +1988,131 @@ class Server:
                 remote.port,
                 candidate.fileno() if candidate is not None else None,
             )
-            reader, writer = await DirectConnector().connect(
-                local, remote, family, prebound_socket=candidate, peer_id=peer_id, attempt=attempt,
+            port_guesses = (
+                tuple(p for p in parse_port_guesses(message.get("Port-Guesses")) if p != remote.port)
+                if message.get("Path") != "Local"
+                else ()
             )
+            last_rst = getattr(self, "_last_rst_endpoints", {}).get(peer_id)
+            if (
+                message.get("Path") != "Local"
+                and last_rst is not None
+                and last_rst[0] == remote.address
+                and last_rst[1] != remote.port
+                and last_rst[2] == family
+                and last_rst[1] not in port_guesses
+            ):
+                port_guesses = (last_rst[1],) + port_guesses
+                LOG.info(
+                    "Prepending last RST port %s for %s (%s) to concurrent retry guesses",
+                    last_rst[1], peer_id, remote.address,
+                )
+            if port_guesses:
+                LOG.info(
+                    "EDM Port-Guesses for %s: %s (probing concurrently with exact port %s using local_port=%s)",
+                    peer_id, ",".join(map(str, port_guesses)), remote.port, local.port,
+                )
+
+                async def _try_exact():
+                    try:
+                        r, w = await asyncio.wait_for(
+                            DirectConnector().connect(
+                                local, remote, family, prebound_socket=candidate, peer_id=peer_id, attempt=attempt,
+                            ),
+                            timeout=4.0,
+                        )
+                        return remote, (r, w)
+                    except Exception:
+                        return None
+
+                guess_stats = {"timeout": 0, "refused": 0, "bind": 0, "other": 0}
+                refused_ports: list[int] = []
+
+                async def _try_guess(guess_port: int):
+                    loop = asyncio.get_running_loop()
+                    deadline = loop.time() + 4.0
+                    for _retry in range(4):
+                        remaining = deadline - loop.time()
+                        if remaining <= 0.05:
+                            break
+                        sock = socket.socket(family, socket.SOCK_STREAM)
+                        sock.setblocking(False)
+                        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                        if hasattr(socket, "SO_REUSEPORT"):
+                            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+                        try:
+                            sock.bind((local.address, local.port))
+                        except OSError:
+                            guess_stats["bind"] += 1
+                            sock.close()
+                            return None
+                        try:
+                            target_addr = (remote.address, guess_port)
+                            await asyncio.wait_for(loop.sock_connect(sock, target_addr), timeout=remaining)
+                            conn = await asyncio.open_connection(sock=sock)
+                            # asyncio enables TCP_NODELAY inside open_connection; restore Nagle after creating the transport.
+                            transport_socket = conn[1].get_extra_info("socket")
+                            if transport_socket is not None:
+                                transport_socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 0)
+                            return Endpoint(remote.address, guess_port, family), conn
+                        except asyncio.TimeoutError:
+                            guess_stats["timeout"] += 1
+                            sock.close()
+                            return None
+                        except ConnectionRefusedError:
+                            guess_stats["refused"] += 1
+                            if guess_port not in refused_ports:
+                                refused_ports.append(guess_port)
+                            sock.close()
+                            if _retry < 3 and (deadline - loop.time()) > 0.35:
+                                await asyncio.sleep(0.25)
+                                continue
+                            return None
+                        except Exception:
+                            guess_stats["other"] += 1
+                            sock.close()
+                            return None
+                    return None
+
+                # Race the exact port and all EDM predicted ports concurrently using the
+                # SAME local port so Simultaneous-Open SYNs cross inside the active window.
+                active_edm = getattr(self, "_active_edm_peers", None)
+                if active_edm is None:
+                    active_edm = set()
+                    self._active_edm_peers = active_edm
+                active_edm.add(peer_id)
+                tasks = [asyncio.create_task(_try_exact())]
+                tasks.extend(asyncio.create_task(_try_guess(gp)) for gp in port_guesses)
+                winner = None
+                try:
+                    for fut in asyncio.as_completed(tasks):
+                        res = await fut
+                        if res is not None:
+                            winner = res
+                            break
+                finally:
+                    active_edm.discard(peer_id)
+                    for t in tasks:
+                        if not t.done():
+                            t.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                if winner is None:
+                    LOG.info(
+                        "EDM guess summary for %s: total=%d timeout=%d refused=%d bind_err=%d other=%d refused_ports=%s",
+                        peer_id, len(port_guesses),
+                        guess_stats["timeout"], guess_stats["refused"],
+                        guess_stats["bind"], guess_stats["other"],
+                        refused_ports[:8],
+                    )
+                    raise DirectConnectionError("exact port and all EDM predicted ports failed")
+                winner_remote, (reader, writer) = winner
+                if winner_remote.port != remote.port:
+                    LOG.info("EDM predicted port %s succeeded for %s!", winner_remote.port, peer_id)
+                remote = winner_remote
+            else:
+                reader, writer = await DirectConnector().connect(
+                    local, remote, family, prebound_socket=candidate, peer_id=peer_id, attempt=attempt,
+                )
             my_nonce = secrets.token_hex(32)
             writer.write(ControlMessage("AUTH", {
                 "Peer-ID": self.config.peer_id,
@@ -1864,6 +2170,7 @@ class Server:
                 "direct-connect exhausted peer_id=%s; keeping coordinator control session",
                 peer_id,
             )
+            await self._notify_punch_failed(peer_id, str(exc))
             raise
         finally:
             # A connector can be cancelled after connect() succeeds but before
@@ -1929,6 +2236,34 @@ class Server:
                 LOG.info("Notified coordinator of punch success for peer %s", peer_id)
             except Exception as exc:
                 LOG.warning("Failed to notify coordinator of punch success for %s: %s", peer_id, exc)
+
+    async def _notify_punch_failed(self, peer_id: str, reason: str = "") -> None:
+        """Notify the coordinator that direct punch failed to release busy lease early."""
+        writer = self._coordinator_writer
+        if writer is not None and not writer.is_closing():
+            fields = {"Peer-ID": peer_id}
+            if reason:
+                fields["Reason"] = reason.replace("\r", " ").replace("\n", " ")[:240]
+            try:
+                writer.write(ControlMessage("PUNCH-FAILED", fields).encode())
+                await writer.drain()
+                LOG.info("Notified coordinator of punch failure for peer %s (%s)", peer_id, reason or "no reason")
+            except Exception as exc:
+                LOG.warning("Failed to notify coordinator of punch failure for %s: %s", peer_id, exc)
+
+    async def _notify_connection_died(self, peer_id: str, reason: str = "") -> None:
+        """Notify the coordinator that an established direct connection died unexpectedly."""
+        writer = self._coordinator_writer
+        if writer is not None and not writer.is_closing():
+            fields = {"Peer-ID": peer_id}
+            if reason:
+                fields["Reason"] = reason.replace("\r", " ").replace("\n", " ")[:240]
+            try:
+                writer.write(ControlMessage("CONNECTION-DIED!!", fields).encode())
+                await writer.drain()
+                LOG.info("Sent CONNECTION-DIED!! for peer %s (%s)", peer_id, reason or "no reason")
+            except Exception as exc:
+                LOG.warning("Failed to send CONNECTION-DIED!! for %s: %s", peer_id, exc)
 
     async def _adopt_direct(
         self,
@@ -2077,6 +2412,7 @@ class Server:
         async def data_plane_liveness() -> None:
             # Verify the newly established path 4 times with IS-TCP-ALIVE?
             # so any immediate or delayed CGNAT RST/stale mapping drops fast.
+            consecutive_misses = 0
             for attempt in range(1, 5):
                 probe_sent_at = time.monotonic()
                 try:
@@ -2093,13 +2429,24 @@ class Server:
                     return
                 await asyncio.sleep(2)
                 if max(last_data_plane_pong, last_data_plane_rx) < probe_sent_at:
+                    consecutive_misses += 1
+                    if consecutive_misses >= 3:
+                        LOG.warning(
+                            "data-plane IS-TCP-ALIVE? timeout on probe %d/4 peer_id=%s (%d consecutive misses); closing stale/CGNAT-reset socket",
+                            attempt,
+                            peer_id,
+                            consecutive_misses,
+                        )
+                        _close_with_reset(writer)
+                        return
                     LOG.warning(
-                        "data-plane IS-TCP-ALIVE? timeout on probe %d/4 peer_id=%s; closing stale/CGNAT-reset socket",
+                        "data-plane IS-TCP-ALIVE? delayed on probe %d/4 peer_id=%s (%d/3); keeping socket alive",
                         attempt,
                         peer_id,
+                        consecutive_misses,
                     )
-                    _close_with_reset(writer)
-                    return
+                else:
+                    consecutive_misses = 0
             while True:
                 await asyncio.sleep(1)
                 if time.monotonic() - last_data_plane_pong >= 45:
@@ -2220,9 +2567,27 @@ class Server:
                 clean_bye = writer in self._direct_bye_received or getattr(self, "_stopping", False)
                 self._direct_bye_received.discard(writer)
                 self._direct_bye_ack_events.pop(writer, None)
-                if time.monotonic() - established_at < 15.0 and not clean_bye:
-                    self._advance_port_pool_offset(family, "early-close")
-                    await self._rotate_direct_port(family, "early-close")
+                if not clean_bye:
+                    rotate_reason = "early-close" if (time.monotonic() - established_at < 15.0) else "reset-or-drop"
+                    # Remember the endpoint that suffered a drop/RST so the next
+                    # punch also retries that port concurrently.
+                    peer_sock_addr = writer.get_extra_info("peername")
+                    if peer_sock_addr and len(peer_sock_addr) >= 2:
+                        rst_map = getattr(self, "_last_rst_endpoints", None)
+                        if rst_map is None:
+                            rst_map = {}
+                            self._last_rst_endpoints = rst_map
+                        rst_map[peer_id] = (str(peer_sock_addr[0]).split("%", 1)[0], int(peer_sock_addr[1]), family)
+                    # Release the old direct-connect slot BEFORE notifying the coordinator
+                    # with CONNECTION-DIED!! so the immediate follow-up PUNCH-GO (often ~0.3s
+                    # later) is never dropped as ignore-duplicate (attempt-already-active).
+                    prev_task = self._direct_connect_tasks.pop(peer_id, None)
+                    self._direct_connect_peer_sessions.pop(peer_id, None)
+                    if prev_task is not None and not prev_task.done() and prev_task is not asyncio.current_task():
+                        prev_task.cancel()
+                    await self._notify_connection_died(peer_id, rotate_reason)
+                    self._advance_port_pool_offset(family, rotate_reason)
+                    await self._rotate_direct_port(family, rotate_reason)
                 await self._after_direct_data(peer_id)
             self.store.end_session(session_id, int(time.time()))
             LOG.info(

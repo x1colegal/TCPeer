@@ -1015,6 +1015,7 @@ class Dhcpv6PdAndUnassignedDropTests(unittest.TestCase):
             overlay_ipv4="", overlay_ipv6="", online=False, last_seen=0,
         )}
         coordinator._persist = MagicMock()
+        coordinator._pair_candidate_cursor = {}
         coordinator.send = AsyncMock()
         peer = RegisteredPeer(
             peer_id="android-tablet",
@@ -1033,6 +1034,283 @@ class Dhcpv6PdAndUnassignedDropTests(unittest.TestCase):
         })
         asyncio.run(coordinator.handle_message(peer, msg))
         self.assertEqual(peer.declared_ipv6, "2804:18:10ff:1ca3:36be:ff:fe8f:cdb9")
+
+    def test_edm_predict_and_parse_port_guesses(self) -> None:
+        from tcppeer.edm import (
+            MAX_PORT_GUESSES,
+            PROBE_PORT_OFFSETS,
+            format_port_guesses,
+            parse_port_guesses,
+            predict_ports,
+        )
+
+        self.assertEqual(PROBE_PORT_OFFSETS, (100, 101, 102))
+        self.assertEqual(MAX_PORT_GUESSES, 32)
+        # Constant ports (EIM) -> None
+        self.assertIsNone(predict_ports([40000, 40000, 40000]))
+        # Predictable sequential EDM ports
+        pred = predict_ports([40000, 40002, 40004])
+        self.assertIsNotNone(pred)
+        assert pred is not None
+        self.assertEqual(pred.predicted_port, 40005)
+        self.assertEqual(pred.guesses[:3], (40005, 40003, 40001))
+        self.assertEqual(len(pred.guesses), MAX_PORT_GUESSES)
+        # Unpredictable / huge jump -> None
+        self.assertIsNone(predict_ports([40000, 40500, 41000]))
+        # Noisy sequential NAT (e.g. another user on Shopping Wi-Fi grabs a port between probes)
+        # Tries +1 on every observed port before moving to +2 (without excluding seen ports).
+        noisy_2 = predict_ports([5001, 5002, 5006])
+        self.assertIsNotNone(noisy_2)
+        assert noisy_2 is not None
+        self.assertEqual(noisy_2.predicted_port, 5007)
+        self.assertEqual(noisy_2.guesses[:5], (5007, 5003, 5002, 5008, 5004))
+        noisy_many = predict_ports([5001, 5002, 5003, 5008, 5009])
+        self.assertIsNotNone(noisy_many)
+        assert noisy_many is not None
+        self.assertEqual(noisy_many.predicted_port, 5010)
+        self.assertEqual(noisy_many.guesses[:5], (5010, 5009, 5004, 5003, 5002))
+        # Real Shopping Wi-Fi pool with duplicate 5001 must still classify as EDM-PREDICTABLE
+        from tcppeer.edm import classify_mapping
+        dup_pool = [(7444, 5001), (7445, 5001), (7446, 5002), (7447, 5003), (7448, 5004), (7449, 5005), (7450, 5006), (7451, 5007)]
+        self.assertEqual(classify_mapping(dup_pool), "EDM-PREDICTABLE")
+        dup_pred = predict_ports([pub for _loc, pub in dup_pool])
+        self.assertIsNotNone(dup_pred)
+        assert dup_pred is not None
+        self.assertEqual(dup_pred.step, 1)
+        self.assertTrue(dup_pred.predictable)
+        self.assertEqual(dup_pred.guesses[0], 5008)
+        # Round-trip format/parse
+        raw = format_port_guesses([40006, 40007, 40006, 99999, 0])
+        self.assertEqual(raw, "40006,40007")
+        self.assertEqual(parse_port_guesses(raw), (40006, 40007))
+
+        # Coordinator _edm_port_guesses detects sequential +1 NAT from port pool
+        from tcppeer.coordinator import Coordinator, RegisteredPeer
+        from tcppeer.edm import classify_mapping
+        # EIM (port-preserving, e.g. LTE IPv6 7444->7444..7447->7447) MUST NOT emit EDM guesses
+        eim_peer = RegisteredPeer(
+            peer_id="lte-ipv6",
+            network="legal",
+            writer=MagicMock(),
+            observed_address="2804:18:170::1",
+            observed_port=7444,
+            ipv6_port_pool=[(7444, 7444), (7445, 7445), (7446, 7446), (7447, 7447)],
+        )
+        self.assertEqual(classify_mapping(eim_peer.ipv6_port_pool), "EIM")
+        self.assertEqual(Coordinator._edm_port_guesses(eim_peer, "IPv6"), ())
+        seq_peer = RegisteredPeer(
+            peer_id="shopping-wifi",
+            network="legal",
+            writer=MagicMock(),
+            observed_address="198.51.100.1",
+            observed_port=40000,
+            ipv4_port_pool=[(7444, 40000), (7445, 40001), (7446, 40002), (7447, 40003)],
+        )
+        self.assertEqual(classify_mapping(seq_peer.ipv4_port_pool), "EDM-PREDICTABLE")
+        guesses = Coordinator._edm_port_guesses(seq_peer, "IPv4")
+        self.assertEqual(guesses[0], 40004)
+        self.assertEqual(len(guesses), MAX_PORT_GUESSES)
+
+        # Scrambled local-port order (Shopping Wi-Fi assigns sequential public ports by arrival)
+        scrambled_peer = RegisteredPeer(
+            peer_id="shopping-wifi-scrambled",
+            network="legal",
+            writer=MagicMock(),
+            observed_address="200.254.84.94",
+            observed_port=5001,
+            ipv4_port_pool=[(7449, 5001), (7446, 5003), (7448, 5004), (7445, 5005), (7447, 5006)],
+        )
+        scrambled_guesses = Coordinator._edm_port_guesses(scrambled_peer, "IPv4")
+        self.assertEqual(scrambled_guesses[0], 5007)
+
+        # Real S24 LTE pool with 1 outlier (64645) next to tight cluster 63270..63289
+        s24_outlier_pool = [
+            (7444, 64645), (7445, 63288), (7446, 63270), (7447, 63271),
+            (7448, 63283), (7449, 63279), (7450, 63285), (7451, 63289),
+        ]
+        self.assertEqual(classify_mapping(s24_outlier_pool), "EDM-PREDICTABLE")
+        s24_pred = predict_ports(sorted(pub for _loc, pub in s24_outlier_pool))
+        self.assertIsNotNone(s24_pred)
+        assert s24_pred is not None
+        self.assertEqual(s24_pred.guesses[0], 63290)
+
+        # Real EIM random pool (x1codebiannotebook) MUST NOT falsely match
+        eim_random_pool = [
+            (7444, 7322), (7445, 8622), (7446, 6266), (7447, 6017),
+            (7448, 5554), (7449, 5284), (7450, 5771), (7451, 7466),
+        ]
+        self.assertEqual(classify_mapping(eim_random_pool), "EIM-OR-RANDOM")
+
+    def test_public_ipv4_candidates_excludes_cgnat_and_private(self) -> None:
+        from tcppeer.coordinator import Coordinator, RegisteredPeer
+
+        left = RegisteredPeer(
+            peer_id="exit",
+            network="legal",
+            writer=MagicMock(),
+            observed_address="177.221.184.80",
+            observed_port=7444,
+            declared_ipv4="177.221.184.80",
+            secondary_ipv4=("100.64.0.1", "10.0.0.5", "192.168.1.20", "172.16.0.1", "189.100.50.5"),
+        )
+        right = RegisteredPeer(
+            peer_id="s24",
+            network="legal",
+            writer=MagicMock(),
+            observed_address="200.254.84.94",
+            observed_port=5001,
+            declared_ipv4="200.254.84.94",
+            secondary_ipv4=("100.64.0.2",),
+        )
+        candidates = Coordinator._public_ipv4_candidates(left, right)
+        self.assertEqual(
+            candidates,
+            [("177.221.184.80", "200.254.84.94"), ("189.100.50.5", "200.254.84.94")],
+        )
+
+    def test_punch_failed_releases_busy_lease(self) -> None:
+        import asyncio
+        import time
+        from tcppeer.coordinator import Coordinator, RegisteredPeer
+        from tcppeer.protocol import ControlMessage, parse_control
+
+        encoded = ControlMessage("PUNCH-FAILED", {"Peer-ID": "exit", "Reason": "timed out"}).encode()
+        parsed = parse_control(encoded)
+        self.assertEqual(parsed.command, "PUNCH-FAILED")
+        self.assertEqual(parsed.get("Peer-ID"), "exit")
+        self.assertEqual(parsed.get("Reason"), "timed out")
+
+        coord = object.__new__(Coordinator)
+        coord.peers = {}
+        coord._punch_lock = asyncio.Lock()
+        coord._punch_busy_until = {
+            ("legal", "s24"): time.monotonic() + 30.0,
+            ("legal", "exit"): time.monotonic() + 30.0,
+        }
+        coord._deferred_punch_tasks = {}
+        peer = RegisteredPeer(
+            peer_id="s24",
+            network="legal",
+            writer=MagicMock(),
+            observed_address="200.254.84.94",
+            observed_port=5001,
+        )
+        asyncio.run(coord.handle_message(peer, parsed))
+        self.assertNotIn(("legal", "s24"), coord._punch_busy_until)
+        self.assertNotIn(("legal", "exit"), coord._punch_busy_until)
+
+    def test_connection_died_clears_active_session_and_forwards(self) -> None:
+        import asyncio
+        import time
+        from tcppeer.coordinator import Coordinator, RegisteredPeer
+        from tcppeer.protocol import ControlMessage, parse_control
+
+        encoded = ControlMessage("CONNECTION-DIED!!", {"Peer-ID": "s24", "Reason": "reset-or-drop"}).encode()
+        parsed = parse_control(encoded)
+        self.assertEqual(parsed.command, "CONNECTION-DIED!!")
+        self.assertEqual(parsed.get("Peer-ID"), "s24")
+
+        coord = object.__new__(Coordinator)
+        coord._punch_lock = asyncio.Lock()
+        coord._punch_busy_until = {("legal", "exit"): time.monotonic() + 30.0, ("legal", "s24"): time.monotonic() + 30.0}
+        coord._deferred_punch_tasks = {}
+        coord._last_local_punch = {}
+        coord._active_direct_sessions = {("legal", "exit", "s24"): ((1.0, 2.0), time.monotonic())}
+        sent: list[tuple[str, dict]] = []
+
+        async def fake_send(_writer, cmd, **fields):
+            sent.append((cmd, fields))
+
+        coord.send = fake_send
+        target_writer = MagicMock()
+        target_writer.is_closing.return_value = False
+        target = RegisteredPeer(peer_id="s24", network="legal", writer=target_writer, observed_address="200.254.84.94", observed_port=5001)
+        peer = RegisteredPeer(peer_id="exit", network="legal", writer=MagicMock(), observed_address="177.221.184.80", observed_port=7444)
+        coord.peers = {("legal", "s24"): target, ("legal", "exit"): peer}
+        asyncio.run(coord.handle_message(peer, parsed))
+        self.assertNotIn(("legal", "exit", "s24"), coord._active_direct_sessions)
+        self.assertNotIn(("legal", "exit"), coord._punch_busy_until)
+        self.assertNotIn(("legal", "s24"), coord._punch_busy_until)
+        self.assertEqual(sent, [("CONNECTION-DIED!!", {"Peer-ID": "exit", "Reason": "reset-or-drop"})])
+
+    def test_simultaneous_open_delays_use_policy_and_latency(self) -> None:
+        from tcppeer.coordinator import Coordinator, RegisteredPeer
+
+        def make_peer(peer_id: str, policy: str, rtt_ms: float | None, c4: int | None = None, role: str = "Client", platform: str = "Linux") -> RegisteredPeer:
+            p = RegisteredPeer(
+                peer_id=peer_id,
+                network="legal",
+                writer=MagicMock(),
+                observed_address="198.51.100.1",
+                observed_port=7444,
+                role=role,
+                platform=platform,
+                ipv4_connect_ms=c4,
+                ipv4_inbound_policy=policy,
+            )
+            p._test_rtt = rtt_ms
+            return p
+
+        with patch.object(Coordinator, "_peer_tcp_rtt_ms", side_effect=lambda p: getattr(p, "_test_rtt", None)):
+            # Local LAN always returns (0, 0)
+            a = make_peer("a", "RST", 100.0)
+            b = make_peer("b", "DROP", 40.0)
+            self.assertEqual(Coordinator._simultaneous_open_delays_ms(a, b, family="IPv4", use_local_candidates=True), (0, 0))
+
+            # RST vs DROP: RST goes first (0), DROP waits 250 + (rst_lat - drop_lat)
+            # rst_lat = 50, drop_lat = 20 -> delta = +30 -> stagger = 280
+            self.assertEqual(Coordinator._simultaneous_open_delays_ms(a, b, family="IPv4"), (0, 280))
+            self.assertEqual(Coordinator._simultaneous_open_delays_ms(b, a, family="IPv4"), (280, 0))
+
+            # OPEN vs RST/DROP: non-OPEN goes first (0), OPEN waits 250
+            open_peer = make_peer("open", "OPEN", 50.0)
+            self.assertEqual(Coordinator._simultaneous_open_delays_ms(open_peer, b, family="IPv4"), (250, 0))
+            self.assertEqual(Coordinator._simultaneous_open_delays_ms(b, open_peer, family="IPv4"), (0, 250))
+
+            # Symmetric RST/RST: faster peer waits by latency diff so SYNs meet simultaneously
+            slow_rst = make_peer("slow", "RST", 200.0)  # lat = 100
+            fast_rst = make_peer("fast", "RST", 60.0)   # lat = 30
+            self.assertEqual(Coordinator._simultaneous_open_delays_ms(slow_rst, fast_rst, family="IPv4"), (0, 70))
+            self.assertEqual(Coordinator._simultaneous_open_delays_ms(fast_rst, slow_rst, family="IPv4"), (70, 0))
+
+            # IPv4 SYN retransmit spike (c4=3193 when rtt=160) is ignored
+            spiky = make_peer("spiky", "RST", 160.0, c4=3193)
+            self.assertAlmostEqual(Coordinator._peer_effective_latency_ms(spiky, "IPv4"), 80.0)
+
+    def test_probe_inbound_policy_classifies_open_rst_drop(self) -> None:
+        from tcppeer.coordinator import Coordinator, RegisteredPeer
+
+        coord = object.__new__(Coordinator)
+        peer = RegisteredPeer(
+            peer_id="s24",
+            network="legal",
+            writer=MagicMock(),
+            observed_address="179.175.178.123",
+            observed_port=26515,
+            declared_ipv4="179.175.178.123",
+            ipv4_inbound_probed_target=("179.175.178.123", 26515),
+        )
+        coord.peers = {("legal", "s24"): peer}
+
+        # OPEN
+        fake_writer = MagicMock()
+        fake_writer.wait_closed = AsyncMock()
+        with patch("tcppeer.coordinator.asyncio.open_connection", AsyncMock(return_value=(MagicMock(), fake_writer))):
+            policy = asyncio.run(coord._probe_inbound_policy(peer, "IPv4", "179.175.178.123", 26515, timeout=0.5))
+        self.assertEqual(policy, "OPEN")
+        self.assertEqual(peer.ipv4_inbound_policy, "OPEN")
+
+        # RST
+        with patch("tcppeer.coordinator.asyncio.open_connection", AsyncMock(side_effect=ConnectionRefusedError("refused"))):
+            policy = asyncio.run(coord._probe_inbound_policy(peer, "IPv4", "179.175.178.123", 26515, timeout=0.5))
+        self.assertEqual(policy, "RST")
+        self.assertEqual(peer.ipv4_inbound_policy, "RST")
+
+        # DROP
+        with patch("tcppeer.coordinator.asyncio.open_connection", AsyncMock(side_effect=asyncio.TimeoutError())):
+            policy = asyncio.run(coord._probe_inbound_policy(peer, "IPv4", "179.175.178.123", 26515, timeout=0.1))
+        self.assertEqual(policy, "DROP")
+        self.assertEqual(peer.ipv4_inbound_policy, "DROP")
 
 
 if __name__ == "__main__":

@@ -2,6 +2,24 @@
 
 All notable changes to TCPeer are documented in this file.
 
+## [1.0-beta.144] - 2026-12-26
+
+### Fixed
+- Guard `refreshConnectivityThenStop()` with `disconnectRequested.get() && connectionGeneration.get() == stopGeneration` and use `stopSelf(latestStartId)` so a delayed disconnect teardown never destroys a newly arrived `ACTION_CONNECT` session (`TcpPeerVpnService.kt`).
+- Track `activeServiceInstance` and `destroyed` in `TcpPeerVpnService` so an old destroyed service instance whose coroutine returns late from blocking I/O can never wipe `TcpPeerRuntime`, remove the foreground notification, or stop a newly created service instance (`TcpPeerVpnService.kt`).
+- Restore EDM (`src/tcppeer/edm.py`) and add matching Android `EdmPredictor.kt` (`PROBE_PORT_OFFSETS = [100, 101, 102]`, `MAX_PORT_GUESSES = 17`) to detect sequential endpoint-dependent NATs (e.g. +1 port per flow), advertise `IPv4-Port-Guesses`/`IPv6-Port-Guesses` on `REGISTER`, include `Port-Guesses` in non-local `PUNCH-GO` (`coordinator.py`), and try predicted ports on Android if the exact port fails (`TcpPeerVpnService.kt`).
+- Cancel `stoppedJob`, `pendingDisconnectJob`, and `pendingRestartJob` cleanly across `connect()`, `disconnect()`, and `restartForNetworkChange()`, and reset `restartRequested` in `connect()`, fixing the Disconnect -> immediate Connect UI desync (button hidden while status shows Disconnected) and rapid network-change deadlocks (`TcpPeerVpnService.kt`).
+- Cap consecutive direct Exit Node punch retries in `runConnection()` at 3 attempts before throwing to force full endpoint rediscovery and fresh coordinator registration on flapping/weak-signal networks instead of looping forever in `Opening a direct TCP6/TCP4 connection.` (`TcpPeerVpnService.kt`).
+- Check `disconnectRequested.get()` and `ConnectionStatus.DISCONNECTED` in `onStartCommand(ACTION_CONNECT)` and ignore stale `updateConnecting()` updates after disconnect.
+- When the primary Exit Node socket is removed from `meshSockets` (`connectedUsing = "-"`, `transport = "-"`), also close `directSocket` and transition `TcpPeerRuntime` + notification out of `TCP6_DIRECT`/`TCP4_DIRECT` to `NO_DIRECT_CONNECTION` so the Home screen and Peers screen stay in sync (`TcpPeerVpnService.kt`).
+- Guard `connect()`'s `catch` block with `connectionGeneration.get() == generation` so a stale failed generation (e.g. `write failed`) never overwrites a newer connection's UI state or notification (`TcpPeerVpnService.kt`).
+- Fix `TcpPeerVpnService.kt` structured concurrency crash when closing a dropped `directSocket` (remove `throw error` in `outputFlusher`, catch non-cancellation exceptions in `peerToTun`), restore `overlayIpv4`/`overlayIpv6` on per-peer reconnect, stop triggering false `"Underlying network changed"` restarts on reconnect, and reuse EDM `Port-Guesses` + `lastRstEndpoints` inside `connectMeshPeer`.
+- Add coordinator-side unsolicited-SYN inbound policy probes (`DROP` / `RST` / `OPEN`) per IPv4/IPv6 family and latency-aware `PUNCH-GO` staggering (`coordinator.py`), so the `RST` peer opens its outbound NAT entry before the `DROP` peer sends its SYN and symmetric peers align their SYNs in flight.
+- Fix `edm.py` `predict_ports()` to isolate the largest contiguous sequential cluster (`gaps <= 256`, `abs(step) <= 32`) when a single outlier port appears in an otherwise sequential ADM/EDM pool (e.g. S24 LTE pool with one random port next to `63270..63289`), while continuing to reject random EIM pools.
+- Fix `coordinator.py` `PUNCH-FAILED` `min_wait` calculation to use `_peer_effective_latency_ms()` (ignoring TCP SYN-retransmission spikes like `3788ms`) instead of leaving peers stuck in the `13s` busy lease, and isolate IPv4 failure backoff when switching families.
+- Retry `ConnectionRefusedError` up to 3 times inside the `4.0s` EDM guess window and log `refused_ports` in `EDM guess summary` (`src/tcppeer/server.py`), and keep all 8 pool listeners open across port rotations with lazy `_pool_listeners`/`_active_edm_peers` initialization for `Client`.
+- Require `consecutive_misses >= 3` before closing a socket on `IS-TCP-ALIVE?` timeout and handle `CONNECTION-DIED!!` per-family with `lastRstEndpoints` prepended on concurrent retry guesses (`server.py`, `TcpPeerVpnService.kt`).
+
 ## [1.0-beta.143] - 2026-12-25
 
 ### Changed
