@@ -108,6 +108,7 @@ class TcpPeerVpnService : VpnService() {
     private var coordinatorSocket: Socket? = null
     @Volatile private var activeCoordinatorOutput: java.io.OutputStream? = null
     private var directSocket: Socket? = null
+    @Volatile private var activePrimaryTunToPeer: Job? = null
     private val byeAckSignals = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
     private val cleanByeSockets: MutableSet<Socket> =
         Collections.newSetFromMap(ConcurrentHashMap<Socket, Boolean>())
@@ -1047,38 +1048,30 @@ class TcpPeerVpnService : VpnService() {
                 )
 
                 try {
-                    val primarySocket = try {
+                    val bindToUnderlying = punch.field("Path") != "Local"
+                    val primarySocket = if (portGuesses.isNotEmpty()) {
+                        val (winningPort, winningSocket) = raceDirectWithEdmGuesses(
+                            address = address,
+                            exactPort = peerPort,
+                            portGuesses = portGuesses,
+                            localPort = localPort,
+                            family = family,
+                            peerId = targetPeerId,
+                            bindToUnderlying = bindToUnderlying,
+                        )
+                        if (winningPort != peerPort) {
+                            peerPort = winningPort
+                            Log.i(TAG, "EDM predicted port $winningPort succeeded for $targetPeerId!")
+                        }
+                        winningSocket
+                    } else {
                         openDirect(
                             address,
                             peerPort,
                             localPort,
                             family,
-                            bindToUnderlying = punch.field("Path") != "Local",
+                            bindToUnderlying = bindToUnderlying,
                         )
-                    } catch (primaryErr: Exception) {
-                        if (portGuesses.isEmpty() || primaryErr is CancellationException) throw primaryErr
-                        Log.w(TAG, "Exact port $peerPort failed; trying ${portGuesses.size} EDM predicted ports")
-                        var guessed: Socket? = null
-                        for (guessPort in portGuesses) {
-                            if (disconnectRequested.get() || connectionGeneration.get() != generation) {
-                                throw CancellationException("Cancelled during EDM port guess")
-                            }
-                            guessed = runCatching {
-                                openDirect(
-                                    address,
-                                    guessPort,
-                                    localPort,
-                                    family,
-                                    bindToUnderlying = true,
-                                )
-                            }.getOrNull()
-                            if (guessed != null) {
-                                peerPort = guessPort
-                                Log.i(TAG, "EDM predicted port $guessPort succeeded for $targetPeerId!")
-                                break
-                            }
-                        }
-                        guessed ?: throw primaryErr
                     }
                     direct = publishDirectSocket(generation, primarySocket)
 
@@ -1111,6 +1104,7 @@ class TcpPeerVpnService : VpnService() {
         // peers and fallback punches have pre-warmed NAT/NAPT66 mappings ready.
         val directInput = direct.getInputStream()
         val directOutput = direct.getOutputStream()
+        direct.soTimeout = 5_000
         val directNonce = AuthProof.generateNonce()
         TcpPeerProtocol.writeControl(directOutput, ControlMessage("AUTH", linkedMapOf(
             "Peer-ID" to config.peerId,
@@ -1727,6 +1721,7 @@ class TcpPeerVpnService : VpnService() {
                                 // Exit Node connection and the entire Android VPN.
                                 meshConnecting.clear()
                                 meshReadySentAt.clear()
+                                lastRstEndpoints.clear()
                                 Log.w(TAG, "Mesh request rejected by coordinator: $reason")
                             }
                         }
@@ -1773,7 +1768,12 @@ class TcpPeerVpnService : VpnService() {
                         error,
                     )
                     closeQuietly(direct)
+                    closeQuietly(coordinator)
+                    activePrimaryTunToPeer?.cancel()
                     closeQuietly(tunStreams.input)
+                } else if (!disconnectRequested.get() && !destroyed) {
+                    closeQuietly(coordinator)
+                    activePrimaryTunToPeer?.cancel()
                 }
             }
 
@@ -1856,31 +1856,31 @@ class TcpPeerVpnService : VpnService() {
                         "initiated=true local_port=$activeLocalPort remote=${formatEndpoint(address, port)}" +
                         if (portGuesses.isNotEmpty()) " edm_guesses=${portGuesses.size}" else "",
                 )
-                try {
-                    openActiveDirect(address, port, activeLocalPort, family, peerId, bindToUnderlying)
-                } catch (primaryErr: Exception) {
-                    if (portGuesses.isEmpty() || primaryErr is CancellationException) throw primaryErr
-                    Log.w(TAG, "Exact port $port failed for $peerId; trying ${portGuesses.size} EDM predicted ports")
-                    var guessed: Socket? = null
-                    for (guessPort in portGuesses) {
-                        if (disconnectRequested.get() || destroyed) {
-                            throw CancellationException("Cancelled during EDM port guess")
-                        }
-                        guessed = runCatching {
-                            openActiveDirect(address, guessPort, activeLocalPort, family, peerId, bindToUnderlying)
-                        }.getOrNull()
-                        if (guessed != null) {
-                            Log.i(TAG, "EDM predicted port $guessPort succeeded for $peerId!")
-                            break
-                        }
+                if (portGuesses.isNotEmpty()) {
+                    val (winningPort, winningSocket) = raceDirectWithEdmGuesses(
+                        address = address,
+                        exactPort = port,
+                        portGuesses = portGuesses,
+                        localPort = activeLocalPort,
+                        family = family,
+                        peerId = peerId,
+                        bindToUnderlying = bindToUnderlying,
+                    )
+                    if (winningPort != port) {
+                        Log.i(TAG, "EDM predicted port $winningPort succeeded for $peerId!")
                     }
-                    guessed ?: throw primaryErr
+                    winningSocket
+                } else {
+                    openActiveDirect(address, port, activeLocalPort, family, peerId, bindToUnderlying)
                 }
             }
         } catch (error: Exception) {
             Log.w(TAG, "Direct mesh connection to $peerId failed", error)
+            meshReadySentAt.remove(peerId)
+            if (!disconnectRequested.get()) {
+                notifyCoordinatorPunchFailed(peerId, error.message ?: "direct mesh connection failed")
+            }
             if (peerId == config.targetPeerId && !disconnectRequested.get()) {
-                meshReadySentAt.remove(peerId)
                 val failures = (meshReconnectFailures[peerId] ?: 0) + 1
                 meshReconnectFailures[peerId] = failures
                 TcpPeerRuntime.update { state ->
@@ -1896,6 +1896,7 @@ class TcpPeerVpnService : VpnService() {
             return
         }
         try {
+            socket.soTimeout = 5_000
             val input = BufferedInputStream(socket.getInputStream(), DIRECT_STREAM_BUFFER_BYTES)
             val output = socket.getOutputStream()
             val myNonce = AuthProof.generateNonce()
@@ -1982,8 +1983,10 @@ class TcpPeerVpnService : VpnService() {
                     if (peerId == config.targetPeerId && !disconnectRequested.get()) {
                         Log.w(TAG, "Primary exit node mesh socket removed for $peerId; closing directSocket to reconnect")
                         closeQuietly(directSocket)
-                    } else if (!cleanByeSockets.remove(socket) && android.os.SystemClock.elapsedRealtime() - establishedAtMs < 15_000L && !disconnectRequested.get()) {
-                        rotateDirectPort(family, config.directPort, "mesh-outbound-early-close")
+                    } else if (!cleanByeSockets.remove(socket) && !disconnectRequested.get() && !destroyed) {
+                        val elapsedMs = android.os.SystemClock.elapsedRealtime() - establishedAtMs
+                        val dropReason = if (elapsedMs < 15_000L) "mesh-outbound-early-close" else "mesh-outbound-reset-or-drop"
+                        recoverDeadMeshPeer(peerId, socket, family, config.directPort, dropReason)
                     }
                 }
             }
@@ -2045,6 +2048,7 @@ class TcpPeerVpnService : VpnService() {
         var peerId = "unknown"
         var output: java.io.OutputStream? = null
         try {
+            socket.soTimeout = 5_000
             val input = BufferedInputStream(socket.getInputStream(), DIRECT_STREAM_BUFFER_BYTES)
             output = socket.getOutputStream()
             val remoteHost = socket.inetAddress?.hostAddress?.substringBefore('%').orEmpty()
@@ -2122,8 +2126,11 @@ class TcpPeerVpnService : VpnService() {
                 liveness.cancel()
                 keepalive.cancel()
                 val meshFamily = if (socket.localAddress is Inet6Address) DirectFamily.IPV6 else DirectFamily.IPV4
-                if (!cleanByeSockets.remove(socket) && android.os.SystemClock.elapsedRealtime() - establishedAtMs < 15_000L && !disconnectRequested.get()) {
-                    rotateDirectPort(meshFamily, config.directPort, "mesh-inbound-early-close")
+                val wasCleanBye = cleanByeSockets.remove(socket)
+                if (!wasCleanBye && !disconnectRequested.get() && !destroyed && peerId != config.targetPeerId) {
+                    val elapsedMs = android.os.SystemClock.elapsedRealtime() - establishedAtMs
+                    val dropReason = if (elapsedMs < 15_000L) "mesh-inbound-early-close" else "mesh-inbound-reset-or-drop"
+                    recoverDeadMeshPeer(peerId, socket, meshFamily, config.directPort, dropReason)
                 }
             }
         } catch (error: Exception) {
@@ -2207,8 +2214,10 @@ class TcpPeerVpnService : VpnService() {
                 "socket=${socketToken(socket)} initiated=$initiated local=${socket.localSocketAddress} " +
                 "remote=${socket.remoteSocketAddress} key=$key",
         )
+        socket.soTimeout = 0
         updateConnectedUsing(peerId, formatSocketEndpoint(socket), socketFamily(socket))
         meshReadySentAt.remove(peerId)
+        lastRstEndpoints.remove(peerId)
         notifyCoordinatorPunchSuccess(peerId)
         return true
     }
@@ -2619,6 +2628,36 @@ class TcpPeerVpnService : VpnService() {
         }
     }
 
+    private fun recoverDeadMeshPeer(
+        peerId: String,
+        socket: Socket,
+        family: DirectFamily,
+        fallbackPort: Int,
+        dropReason: String,
+    ) {
+        val rstAddr = socket.inetAddress?.hostAddress?.substringBefore('%').orEmpty()
+        val rstPort = socket.port
+        if (rstAddr.isNotEmpty() && rstPort in 1..65535) {
+            lastRstEndpoints[peerId] = rstAddr to rstPort
+        }
+        rotateDirectPort(family, activeDirectPorts[family] ?: fallbackPort, dropReason)
+        notifyCoordinatorConnectionDied(peerId, dropReason)
+        meshReadySentAt.remove(peerId)
+        if (shouldRequestMeshPunch(peerId)) {
+            coordinatorSocket?.takeUnless { it.isClosed }?.getOutputStream()?.let { output ->
+                try {
+                    writeCoordinatorControl(
+                        output,
+                        ControlMessage("PUNCH-READY", mapOf("Peer-ID" to peerId)),
+                    )
+                    Log.i(TAG, "Sent PUNCH-READY to recover mesh peer_id=$peerId reason=$dropReason")
+                } catch (error: Exception) {
+                    Log.w(TAG, "Failed to send PUNCH-READY for dead mesh peer_id=$peerId", error)
+                }
+            }
+        }
+    }
+
     private fun resolveCoordinatorAddresses(
         config: VpnConfiguration,
         physicalNetwork: Network?,
@@ -2901,6 +2940,98 @@ class TcpPeerVpnService : VpnService() {
                 openActiveDirect(address, port, localPort, family, "primary", bindToUnderlying)
             }
         }
+
+    private suspend fun raceDirectWithEdmGuesses(
+        address: InetAddress,
+        exactPort: Int,
+        portGuesses: List<Int>,
+        localPort: Int,
+        family: DirectFamily,
+        peerId: String,
+        bindToUnderlying: Boolean,
+        windowMs: Long = 4_000L,
+    ): Pair<Int, Socket> = coroutineScope {
+        val candidates = listOf(exactPort) + portGuesses.filter { it != exactPort }
+        Log.i(
+            TAG,
+            "EDM concurrent race peer_id=$peerId family=${familyLabel(family)} " +
+                "local_port=$localPort exact=$exactPort guesses=${candidates.size - 1} window_ms=$windowMs",
+        )
+        closeDirectListener(family)
+        val deadlineMs = android.os.SystemClock.elapsedRealtime() + windowMs
+        val winner = CompletableDeferred<Pair<Int, Socket>>()
+        val remaining = java.util.concurrent.atomic.AtomicInteger(candidates.size)
+        val openSockets = Collections.newSetFromMap(ConcurrentHashMap<Socket, Boolean>())
+
+        val boundNetwork = if (bindToUnderlying) {
+            synchronized(this@TcpPeerVpnService) { underlyingNetwork }
+                ?: throw IllegalStateException("No physical network is available for the direct socket")
+        } else {
+            null
+        }
+        val bindAddr = if (family == DirectFamily.IPV6) {
+            InetAddress.getByName("::")
+        } else {
+            InetAddress.getByName("0.0.0.0")
+        }
+
+        val jobs = candidates.map { targetPort ->
+            launch(Dispatchers.IO) {
+                try {
+                    while (!winner.isCompleted && !disconnectRequested.get() && !destroyed) {
+                        val leftMs = deadlineMs - android.os.SystemClock.elapsedRealtime()
+                        if (leftMs <= 50L) return@launch
+                        val socket = OsTcpSocket(if (family == DirectFamily.IPV6) OsConstants.AF_INET6 else OsConstants.AF_INET)
+                        openSockets.add(socket)
+                        try {
+                            socket.reuseAddress = true
+                            socket.tcpNoDelay = false
+                            socket.bindNetwork(boundNetwork)
+                            socket.bind(InetSocketAddress(bindAddr, localPort))
+                            socket.connect(InetSocketAddress(address, targetPort), leftMs.toInt())
+                            socket.soTimeout = 5_000
+                            socket.keepAlive = true
+                            if (winner.complete(targetPort to socket)) {
+                                openSockets.remove(socket)
+                                return@launch
+                            } else {
+                                openSockets.remove(socket)
+                                closeQuietly(socket)
+                                return@launch
+                            }
+                        } catch (error: Exception) {
+                            openSockets.remove(socket)
+                            closeQuietly(socket)
+                            val isRefused = error is java.net.ConnectException ||
+                                error.message?.contains("ECONNREFUSED", ignoreCase = true) == true
+                            if (isRefused && (deadlineMs - android.os.SystemClock.elapsedRealtime()) > 250L && !winner.isCompleted) {
+                                delay(200L)
+                                continue
+                            }
+                            return@launch
+                        }
+                    }
+                } finally {
+                    if (remaining.decrementAndGet() == 0 && !winner.isCompleted) {
+                        winner.completeExceptionally(
+                            IllegalStateException("exact port and all EDM predicted ports failed"),
+                        )
+                    }
+                }
+            }
+        }
+
+        try {
+            val result = withTimeout(windowMs + 500L) { winner.await() }
+            result
+        } catch (error: kotlinx.coroutines.TimeoutCancellationException) {
+            throw IllegalStateException("exact port and all EDM predicted ports failed", error)
+        } finally {
+            jobs.forEach { it.cancel() }
+            openSockets.toList().forEach(::closeQuietly)
+            openSockets.clear()
+        }
+    }
 
     private suspend fun openActiveDirect(
         address: InetAddress,
@@ -3712,6 +3843,7 @@ class TcpPeerVpnService : VpnService() {
                 Log.w(TAG, "Primary peerToTun ended; keeping session alive for re-punch", error)
             }
         }
+        activePrimaryTunToPeer = tunToPeer
         try {
             // Wait for the primary direct socket side to finish. If only the
             // primary direct socket drops while the coordinator control session
@@ -3749,6 +3881,9 @@ class TcpPeerVpnService : VpnService() {
             if (this@TcpPeerVpnService.directSocket === directSocket) {
                 this@TcpPeerVpnService.directSocket = null
             }
+            if (activePrimaryTunToPeer === tunToPeer) {
+                activePrimaryTunToPeer = null
+            }
             val elapsedMs = android.os.SystemClock.elapsedRealtime() - establishedAtMs
             val primaryFamily = if (directSocket.localAddress is Inet6Address) DirectFamily.IPV6 else DirectFamily.IPV4
             val keepSessionAlive = !disconnectRequested.get() &&
@@ -3780,17 +3915,37 @@ class TcpPeerVpnService : VpnService() {
                     }
                     updateNotification(ConnectionStatus.NO_DIRECT_CONNECTION)
                     notifyCoordinatorConnectionDied(primaryPeerId, dropReason)
-                    runCatching {
+                    val readySent = runCatching {
                         writeCoordinatorControl(
                             controlOutput,
                             ControlMessage("PUNCH-READY", mapOf("Peer-ID" to primaryPeerId)),
                         )
+                    }.isSuccess
+                    if (!readySent) {
+                        Log.w(TAG, "Coordinator control write failed after primary drop; tearing down session to reconnect")
+                        closeQuietly(coordinatorSocket)
+                        tunToPeer.cancel()
                     }
                 }
             }
-            if (keepSessionAlive) {
+            if (keepSessionAlive && coordinatorSocket?.takeUnless { it.isClosed } != null && tunToPeer.isActive) {
                 Log.i(TAG, "Primary direct socket closed; keeping coordinator session, listeners, and mesh peers alive for re-punch")
-                tunToPeer.join()
+                activePrimaryTunToPeer = tunToPeer
+                try {
+                    while (
+                        tunToPeer.isActive &&
+                        !disconnectRequested.get() &&
+                        !destroyed &&
+                        activeServiceInstance.get() === this@TcpPeerVpnService &&
+                        coordinatorSocket?.takeUnless { it.isClosed } != null
+                    ) {
+                        delay(500)
+                    }
+                } finally {
+                    if (activePrimaryTunToPeer === tunToPeer) {
+                        activePrimaryTunToPeer = null
+                    }
+                }
             }
             tunToPeer.cancel()
             pingRequests.cancel()
@@ -4305,6 +4460,7 @@ class TcpPeerVpnService : VpnService() {
         meshConnecting.clear()
         meshPunchActive.clear()
         meshReadySentAt.clear()
+        lastRstEndpoints.clear()
         inFlightSockets.forEach(::closeQuietly)
         inFlightSockets.clear()
         closeEndpointMappingSockets()

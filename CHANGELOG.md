@@ -2,6 +2,16 @@
 
 All notable changes to TCPeer are documented in this file.
 
+## [1.0-beta.145] - 2026-12-26
+
+### Fixed
+- Automatically recover dead non-primary mesh peer sockets in both `connectMeshPeer()` and `acceptMeshConnections()` (`TcpPeerVpnService.kt`): record `lastRstEndpoints`, rotate the direct port for that family, send `CONNECTION-DIED!!`, and immediately send `PUNCH-READY` instead of leaving the mesh peer dead.
+- Fix `"The direct connection was lost."` hang when the underlying network dies (`TcpPeerVpnService.kt`): cancel `activePrimaryTunToPeer` and close `coordinator` when `coordinatorControlJob` exits, tear down immediately if the post-drop `PUNCH-READY` write fails, and poll `coordinatorSocket` liveness during the `keepSessionAlive` wait instead of blocking indefinitely in `tunToPeer.join()`.
+- Send `PUNCH-FAILED` and clear `meshReadySentAt` when `connectMeshPeer()` fails (`TcpPeerVpnService.kt`) so failed mesh punches immediately release the coordinator's `13s` busy lease instead of starving other peers.
+- Race exact port and all EDM `Port-Guesses` **concurrently** via `raceDirectWithEdmGuesses()` in both `runConnection()` and `connectMeshPeer()` (`TcpPeerVpnService.kt`), matching `server.py`, retrying `ECONNREFUSED` throughout the full `4.0s` window so GT-P5200 and Galaxy A8+ connect to EDM/ADM peers in under 2s instead of looping sequentially.
+- Clear stale `lastRstEndpoints` on `adoptMeshSocket()`, session restart, and disconnect (`TcpPeerVpnService.kt`) so an old RST port (like `:5468`) is never kept alive forever across unrelated sessions or network changes.
+- Enforce a `5s` `soTimeout` during `AUTH` / `AUTH-PROOF` and address negotiation after `connect()` (`TcpPeerVpnService.kt`), restoring `soTimeout = 0` only once the tunnel is established, so a dropped/RST socket during negotiation fails fast instead of hanging.
+
 ## [1.0-beta.144] - 2026-12-26
 
 ### Fixed
