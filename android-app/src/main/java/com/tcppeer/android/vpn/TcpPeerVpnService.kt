@@ -134,6 +134,7 @@ class TcpPeerVpnService : VpnService() {
     @Volatile private var coordClockOffsetMs: Long? = null
     @Volatile private var ipv4ConnectMs: Long? = null
     private val activeDirectPorts = ConcurrentHashMap<DirectFamily, Int>()
+    private val coordinatorProbeServers = ConcurrentHashMap<String, java.net.ServerSocket>()
     private val preferredPortOffsets = ConcurrentHashMap<DirectFamily, Int>()
     private val ipv4PortPool = java.util.Collections.synchronizedList(mutableListOf<Pair<Int, Int>>())
     private val ipv6PortPool = java.util.Collections.synchronizedList(mutableListOf<Pair<Int, Int>>())
@@ -1535,6 +1536,18 @@ class TcpPeerVpnService : VpnService() {
 
                             }
 
+                            "START-COORDINATOR-PROBE-SOCK" -> {
+                                val probeFamily = message.field("Family")?.trim()?.uppercase().orEmpty().ifEmpty { "IPv4" }
+                                val probePort = message.field("Port")?.toIntOrNull()?.takeIf { it in 1..65535 } ?: config.directPort
+                                launch(Dispatchers.IO) {
+                                    startCoordinatorProbeSocket(probeFamily, probePort)
+                                }
+                            }
+                            "CLOSE-COORDINATOR-PROBE-SOCK" -> {
+                                val probeFamily = message.field("Family")?.trim()?.uppercase().orEmpty().ifEmpty { "IPv4" }
+                                val probePort = message.field("Port")?.toIntOrNull()?.takeIf { it in 1..65535 } ?: 0
+                                closeCoordinatorProbeSocket(probeFamily, probePort)
+                            }
                             "CONNECTION-DIED!!" -> {
                                 val diedPeer = message.field("Peer-ID") ?: ""
                                 val diedReason = message.field("Reason").orEmpty().ifBlank { "remote peer reported drop" }
@@ -2476,6 +2489,17 @@ class TcpPeerVpnService : VpnService() {
                     }
                     "PING", "KEEPALIVE" -> writeCoordinatorControl(output, ControlMessage("PONG"))
                     "PONG" -> recordCoordPong(message)
+                    "START-COORDINATOR-PROBE-SOCK" -> {
+                        val probeFamily = message.field("Family")?.trim()?.uppercase().orEmpty().ifEmpty { "IPv4" }
+                        val probePort = message.field("Port")?.toIntOrNull()?.takeIf { it in 1..65535 }
+                            ?: (activeVpnConfig?.directPort ?: 7444)
+                        startCoordinatorProbeSocket(probeFamily, probePort)
+                    }
+                    "CLOSE-COORDINATOR-PROBE-SOCK" -> {
+                        val probeFamily = message.field("Family")?.trim()?.uppercase().orEmpty().ifEmpty { "IPv4" }
+                        val probePort = message.field("Port")?.toIntOrNull()?.takeIf { it in 1..65535 } ?: 0
+                        closeCoordinatorProbeSocket(probeFamily, probePort)
+                    }
                     "AUTH-ERROR", "DISCONNECT" -> throw ProtocolException(message.field("Reason") ?: "Coordinator disconnected")
                     "ERROR" -> throw ProtocolException(message.field("Reason") ?: "Coordinator rejected the direct connection")
                 }
@@ -2496,6 +2520,17 @@ class TcpPeerVpnService : VpnService() {
                 "PING", "KEEPALIVE" -> {
                     Log.d(TAG, "Answered coordinator liveness probe while waiting for $phase")
                     writeCoordinatorControl(output, ControlMessage("PONG"))
+                }
+                "START-COORDINATOR-PROBE-SOCK" -> {
+                    val probeFamily = message.field("Family")?.trim()?.uppercase().orEmpty().ifEmpty { "IPv4" }
+                    val probePort = message.field("Port")?.toIntOrNull()?.takeIf { it in 1..65535 }
+                        ?: (activeVpnConfig?.directPort ?: 7444)
+                    startCoordinatorProbeSocket(probeFamily, probePort)
+                }
+                "CLOSE-COORDINATOR-PROBE-SOCK" -> {
+                    val probeFamily = message.field("Family")?.trim()?.uppercase().orEmpty().ifEmpty { "IPv4" }
+                    val probePort = message.field("Port")?.toIntOrNull()?.takeIf { it in 1..65535 } ?: 0
+                    closeCoordinatorProbeSocket(probeFamily, probePort)
                 }
                 "AUTH-ERROR", "DISCONNECT", "ERROR" -> throw ProtocolException(
                     message.field("Reason") ?: "Coordinator rejected $phase",
@@ -2525,6 +2560,19 @@ class TcpPeerVpnService : VpnService() {
             val message = TcpPeerProtocol.readControl(input)
             if (message.command == "PONG") {
                 recordCoordPong(message)
+                continue
+            }
+            if (message.command == "START-COORDINATOR-PROBE-SOCK") {
+                val probeFamily = message.field("Family")?.trim()?.uppercase().orEmpty().ifEmpty { "IPv4" }
+                val probePort = message.field("Port")?.toIntOrNull()?.takeIf { it in 1..65535 }
+                    ?: (activeVpnConfig?.directPort ?: 7444)
+                startCoordinatorProbeSocket(probeFamily, probePort)
+                continue
+            }
+            if (message.command == "CLOSE-COORDINATOR-PROBE-SOCK") {
+                val probeFamily = message.field("Family")?.trim()?.uppercase().orEmpty().ifEmpty { "IPv4" }
+                val probePort = message.field("Port")?.toIntOrNull()?.takeIf { it in 1..65535 } ?: 0
+                closeCoordinatorProbeSocket(probeFamily, probePort)
                 continue
             }
             if (message.command == "ERROR") throw ProtocolException(message.field("Reason") ?: "Device list failed")
@@ -2608,6 +2656,63 @@ class TcpPeerVpnService : VpnService() {
                 Log.i(TAG, "Sent PUNCH-FAILED for peer_id=$peerId reason=${cleanReason.ifEmpty { "none" }} to coordinator")
             } catch (error: Exception) {
                 Log.w(TAG, "Failed to send PUNCH-FAILED for peer_id=$peerId", error)
+            }
+        }
+    }
+
+    private fun startCoordinatorProbeSocket(familyName: String, port: Int) {
+        val key = "$familyName:$port"
+        coordinatorProbeServers.remove(key)?.let { runCatching { it.close() } }
+        try {
+            val serverSocket = java.net.ServerSocket()
+            serverSocket.reuseAddress = true
+            val bindAddr = if (familyName == "IPV6") InetAddress.getByName("::") else InetAddress.getByName("0.0.0.0")
+            serverSocket.bind(InetSocketAddress(bindAddr, port), 4)
+            serverSocket.soTimeout = 10_000
+            coordinatorProbeServers[key] = serverSocket
+            Log.i(TAG, "Opened coordinator probe listener ($familyName port=$port)")
+            serviceScope.launch(Dispatchers.IO) {
+                try {
+                    while (!serverSocket.isClosed && coordinatorProbeServers[key] === serverSocket) {
+                        val client = try {
+                            serverSocket.accept()
+                        } catch (_: SocketTimeoutException) {
+                            break
+                        } catch (_: Exception) {
+                            break
+                        }
+                        try {
+                            client.soTimeout = 2_000
+                            val req = TcpPeerProtocol.readControl(BufferedInputStream(client.getInputStream()))
+                            if (req.command == "COORDINATOR-PROBE-TEST") {
+                                TcpPeerProtocol.writeControl(client.getOutputStream(), ControlMessage("COORDINATOR-PROBE-OK"))
+                                Log.i(TAG, "Answered COORDINATOR-PROBE-TEST with COORDINATOR-PROBE-OK ($familyName port=$port)")
+                            }
+                        } catch (_: Exception) {
+                        } finally {
+                            closeQuietly(client)
+                        }
+                    }
+                } finally {
+                    coordinatorProbeServers.remove(key, serverSocket)
+                    runCatching { serverSocket.close() }
+                }
+            }
+        } catch (error: Exception) {
+            Log.w(TAG, "Failed to open coordinator probe listener ($familyName port=$port): ${error.message}")
+        }
+    }
+
+    private fun closeCoordinatorProbeSocket(familyName: String, port: Int) {
+        val keys = if (port in 1..65535) {
+            listOf("$familyName:$port")
+        } else {
+            coordinatorProbeServers.keys.filter { it.startsWith("$familyName:") }
+        }
+        keys.forEach { key ->
+            coordinatorProbeServers.remove(key)?.let { serverSocket ->
+                runCatching { serverSocket.close() }
+                Log.i(TAG, "Closed coordinator probe listener ($key)")
             }
         }
     }
@@ -3915,36 +4020,9 @@ class TcpPeerVpnService : VpnService() {
                     }
                     updateNotification(ConnectionStatus.NO_DIRECT_CONNECTION)
                     notifyCoordinatorConnectionDied(primaryPeerId, dropReason)
-                    val readySent = runCatching {
-                        writeCoordinatorControl(
-                            controlOutput,
-                            ControlMessage("PUNCH-READY", mapOf("Peer-ID" to primaryPeerId)),
-                        )
-                    }.isSuccess
-                    if (!readySent) {
-                        Log.w(TAG, "Coordinator control write failed after primary drop; tearing down session to reconnect")
-                        closeQuietly(coordinatorSocket)
-                        tunToPeer.cancel()
-                    }
-                }
-            }
-            if (keepSessionAlive && coordinatorSocket?.takeUnless { it.isClosed } != null && tunToPeer.isActive) {
-                Log.i(TAG, "Primary direct socket closed; keeping coordinator session, listeners, and mesh peers alive for re-punch")
-                activePrimaryTunToPeer = tunToPeer
-                try {
-                    while (
-                        tunToPeer.isActive &&
-                        !disconnectRequested.get() &&
-                        !destroyed &&
-                        activeServiceInstance.get() === this@TcpPeerVpnService &&
-                        coordinatorSocket?.takeUnless { it.isClosed } != null
-                    ) {
-                        delay(500)
-                    }
-                } finally {
-                    if (activePrimaryTunToPeer === tunToPeer) {
-                        activePrimaryTunToPeer = null
-                    }
+                    Log.w(TAG, "Primary direct connection lost ($dropReason); closing VPN tunnel immediately and reconnecting")
+                    closeQuietly(coordinatorSocket)
+                    tunToPeer.cancel()
                 }
             }
             tunToPeer.cancel()

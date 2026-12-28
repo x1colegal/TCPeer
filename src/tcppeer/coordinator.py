@@ -1454,7 +1454,7 @@ class Coordinator:
         return min(400, extra) if extra > 40 else 0
 
     def _schedule_inbound_probes(self, peer: RegisteredPeer) -> None:
-        """Probe peer's mapped ports with unsolicited SYNs to detect DROP vs RST vs OPEN."""
+        """Probe peer's mapped port (preferring local 7444) with an unsolicited SYN to detect DROP vs RST vs OPEN."""
         tasks = getattr(self, "_inbound_probe_tasks", None)
         if tasks is None:
             tasks = set()
@@ -1470,21 +1470,16 @@ class Coordinator:
             if family == "IPv4":
                 if not parsed.is_global or parsed in ipaddress.IPv4Network("192.0.0.0/29"):
                     continue
-                port = (
-                    peer.ipv4_port_pool[0][1]
-                    if peer.ipv4_port_pool
-                    else (peer.mapped_ipv4_port or 0)
-                )
+                pool = peer.ipv4_port_pool
+                mapped_port = peer.mapped_ipv4_port
                 prev_target = peer.ipv4_inbound_probed_target
             else:
                 if not parsed.is_global:
                     continue
-                port = (
-                    peer.ipv6_port_pool[0][1]
-                    if peer.ipv6_port_pool
-                    else (peer.mapped_ipv6_port or 0)
-                )
+                pool = peer.ipv6_port_pool
+                mapped_port = peer.mapped_ipv6_port
                 prev_target = peer.ipv6_inbound_probed_target
+            local_port, port = self._select_probe_port(pool, mapped_port)
             if not (1 <= port <= 65535):
                 continue
             target = (str(parsed), int(port))
@@ -1498,9 +1493,29 @@ class Coordinator:
                 loop = asyncio.get_running_loop()
             except RuntimeError:
                 continue
-            task = loop.create_task(self._probe_inbound_policy(peer, family, target[0], target[1]))
+            task = loop.create_task(
+                self._probe_inbound_policy(
+                    peer,
+                    family,
+                    target[0],
+                    target[1],
+                    local_port=int(local_port),
+                )
+            )
             tasks.add(task)
             task.add_done_callback(tasks.discard)
+
+    @staticmethod
+    def _select_probe_port(pool: list[tuple[int, int]], mapped_port: int | None) -> tuple[int, int]:
+        for local_port, ext_port in pool:
+            if local_port == 7444 and 1 <= ext_port <= 65535:
+                return (7444, int(ext_port))
+        for local_port, ext_port in pool:
+            if 1 <= local_port <= 65535 and 1 <= ext_port <= 65535:
+                return (int(local_port), int(ext_port))
+        if mapped_port and 1 <= mapped_port <= 65535:
+            return (7444, int(mapped_port))
+        return (7444, 7444)
 
     async def _probe_inbound_policy(
         self,
@@ -1508,18 +1523,28 @@ class Coordinator:
         family: str,
         address: str,
         port: int,
-        timeout: float = 1.2,
+        timeout: float = 3.0,
+        local_port: int = 0,
     ) -> str:
-        """Send an unsolicited TCP SYN to (address, port) and classify DROP / RST / OPEN."""
+        """Ask peer to open a probe socket, send an unsolicited TCP SYN, and classify DROP / RST / OPEN."""
+        probe_port = local_port if 1 <= local_port <= 65535 else port
+        try:
+            await self.send(peer.writer, "START-COORDINATOR-PROBE-SOCK", Family=family, Port=str(probe_port))
+            await asyncio.sleep(0.25)
+        except Exception:
+            pass
         started = time.monotonic()
         policy = ""
         writer: asyncio.StreamWriter | None = None
         try:
-            _reader, writer = await asyncio.wait_for(
+            reader, writer = await asyncio.wait_for(
                 asyncio.open_connection(address, port),
                 timeout=timeout,
             )
-            policy = "OPEN"
+            writer.write(ControlMessage("COORDINATOR-PROBE-TEST", {}).encode())
+            await writer.drain()
+            reply = await asyncio.wait_for(read_control(reader), timeout=1.0)
+            policy = "OPEN" if reply.command == "COORDINATOR-PROBE-OK" else ""
         except ConnectionRefusedError:
             policy = "RST"
         except (asyncio.TimeoutError, TimeoutError):
@@ -1533,6 +1558,10 @@ class Coordinator:
                     await asyncio.wait_for(writer.wait_closed(), timeout=0.3)
                 except Exception:
                     pass
+            try:
+                await self.send(peer.writer, "CLOSE-COORDINATOR-PROBE-SOCK", Family=family, Port=str(probe_port))
+            except Exception:
+                pass
         elapsed_ms = max(1, round((time.monotonic() - started) * 1000))
         current = self.peers.get((peer.network, peer.peer_id))
         target = (address, port)
@@ -1544,8 +1573,8 @@ class Coordinator:
                 peer.ipv6_inbound_policy = policy
                 peer.ipv6_inbound_probe_ms = elapsed_ms
         LOG.info(
-            "Inbound SYN probe peer=%s family=%s target=%s:%d policy=%s elapsed=%dms",
-            peer.peer_id, family, address, port, policy or "UNKNOWN", elapsed_ms,
+            "Inbound SYN probe peer=%s family=%s target=%s:%d (local=%d) policy=%s elapsed=%dms",
+            peer.peer_id, family, address, port, probe_port, policy or "UNKNOWN", elapsed_ms,
         )
         return policy
 

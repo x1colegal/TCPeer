@@ -1010,6 +1010,75 @@ class Server:
                     if writer is not None:
                         _close_with_reset(writer)
 
+    async def _start_coordinator_probe_sock(self, message: ControlMessage) -> None:
+        family_name = (message.get("Family") or "IPv4").strip().upper()
+        port_raw = (message.get("Port") or "").strip()
+        port = int(port_raw) if port_raw.isdigit() else 0
+        if not (1 <= port <= 65535):
+            return
+        family = socket.AF_INET6 if family_name == "IPV6" else socket.AF_INET
+        probes = getattr(self, "_coord_probe_servers", None)
+        if probes is None:
+            probes = {}
+            self._coord_probe_servers = probes
+        key = (family_name, port)
+        prev = probes.pop(key, None)
+        if prev is not None:
+            prev.close()
+        bind_addr = (
+            getattr(self, "_direct_bind_ipv6", None) or "::"
+            if family == socket.AF_INET6
+            else getattr(self, "_direct_bind_ipv4", None) or "0.0.0.0"
+        )
+
+        async def _handle_probe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                req = await asyncio.wait_for(read_control(reader), timeout=2.0)
+                if req.command == "COORDINATOR-PROBE-TEST":
+                    writer.write(ControlMessage("COORDINATOR-PROBE-OK", {}).encode())
+                    await writer.drain()
+                    LOG.info("Answered COORDINATOR-PROBE-TEST with COORDINATOR-PROBE-OK (%s port=%d)", family_name, port)
+            except Exception:
+                pass
+            finally:
+                writer.close()
+                try:
+                    await asyncio.wait_for(writer.wait_closed(), timeout=0.3)
+                except Exception:
+                    pass
+
+        try:
+            srv = await asyncio.start_server(
+                _handle_probe,
+                host=bind_addr,
+                port=port,
+                family=family,
+                reuse_address=True,
+                reuse_port=hasattr(socket, "SO_REUSEPORT"),
+            )
+            probes[key] = srv
+            LOG.info("Opened coordinator probe listener (%s %s:%d)", family_name, bind_addr, port)
+        except OSError as exc:
+            LOG.debug("Coordinator probe listener (%s %s:%d) reusing existing or failed: %s", family_name, bind_addr, port, exc)
+
+    async def _close_coordinator_probe_sock(self, message: ControlMessage) -> None:
+        family_name = (message.get("Family") or "IPv4").strip().upper()
+        port_raw = (message.get("Port") or "").strip()
+        port = int(port_raw) if port_raw.isdigit() else 0
+        probes = getattr(self, "_coord_probe_servers", None)
+        if not probes:
+            return
+        targets = [(family_name, port)] if port in range(1, 65536) else [k for k in list(probes) if k[0] == family_name]
+        for key in targets:
+            srv = probes.pop(key, None)
+            if srv is not None:
+                srv.close()
+                try:
+                    await asyncio.wait_for(srv.wait_closed(), timeout=0.3)
+                except Exception:
+                    pass
+                LOG.info("Closed coordinator probe listener (%s port=%d)", key[0], key[1])
+
     async def _control_session(self) -> None:
         self._refresh_direct_bind_addresses()
         reader, writer = await self._open_coordinator_connection()
@@ -1191,6 +1260,10 @@ class Server:
                 peer_id = message.get("Peer-ID") or ""
                 if peer_id:
                     LOG.info("Coordinator forwarded PUNCH-SUCCESS from peer %s", peer_id)
+            elif message.command == "START-COORDINATOR-PROBE-SOCK":
+                await self._start_coordinator_probe_sock(message)
+            elif message.command == "CLOSE-COORDINATOR-PROBE-SOCK":
+                await self._close_coordinator_probe_sock(message)
             elif message.command == "CONNECTION-DIED!!":
                 peer_id = (message.get("Peer-ID") or "").strip()
                 reason = (message.get("Reason") or "").strip()

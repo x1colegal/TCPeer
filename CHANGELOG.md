@@ -2,6 +2,12 @@
 
 All notable changes to TCPeer are documented in this file.
 
+## [1.0-beta.146] - 2026-12-28
+
+### Added
+- Coordinated inbound-SYN probe socket flow (`START-COORDINATOR-PROBE-SOCK` / `COORDINATOR-PROBE-TEST` / `COORDINATOR-PROBE-OK` / `CLOSE-COORDINATOR-PROBE-SOCK`) probing the peer's mapped `port_pool` port (preferring `local=7444`, `3.0s` timeout to catch delayed `RST`s and detect CGNATs that send `RST` when a mapping exists) across coordinator, Linux, and Android (including `awaitPunchGo()`, `readExpectedControl()`, and `readDeviceList()`).
+- Tear down the VPN tunnel and coordinator session immediately when `"The direct connection was lost."` occurs in `exchangePackets()` (`TcpPeerVpnService.kt`) instead of holding the dead tunnel open in `NO_DIRECT_CONNECTION` and risking getting stuck on it.
+
 ## [1.0-beta.145] - 2026-12-26
 
 ### Fixed

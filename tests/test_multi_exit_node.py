@@ -1291,26 +1291,47 @@ class Dhcpv6PdAndUnassignedDropTests(unittest.TestCase):
             ipv4_inbound_probed_target=("179.175.178.123", 26515),
         )
         coord.peers = {("legal", "s24"): peer}
+        sent_cmds: list[tuple[str, dict]] = []
 
-        # OPEN
+        async def fake_send(_w, cmd, **fields):
+            sent_cmds.append((cmd, fields))
+
+        coord.send = fake_send
+
+        # OPEN (requires COORDINATOR-PROBE-OK reply)
         fake_writer = MagicMock()
+        fake_writer.drain = AsyncMock()
         fake_writer.wait_closed = AsyncMock()
-        with patch("tcppeer.coordinator.asyncio.open_connection", AsyncMock(return_value=(MagicMock(), fake_writer))):
-            policy = asyncio.run(coord._probe_inbound_policy(peer, "IPv4", "179.175.178.123", 26515, timeout=0.5))
+        with patch("tcppeer.coordinator.asyncio.sleep", AsyncMock()), \
+             patch("tcppeer.coordinator.asyncio.open_connection", AsyncMock(return_value=(MagicMock(), fake_writer))), \
+             patch("tcppeer.coordinator.read_control", AsyncMock(return_value=SimpleNamespace(command="COORDINATOR-PROBE-OK"))):
+            policy = asyncio.run(coord._probe_inbound_policy(peer, "IPv4", "179.175.178.123", 26515, timeout=0.5, local_port=7444))
         self.assertEqual(policy, "OPEN")
         self.assertEqual(peer.ipv4_inbound_policy, "OPEN")
+        self.assertEqual(sent_cmds[0], ("START-COORDINATOR-PROBE-SOCK", {"Family": "IPv4", "Port": "7444"}))
+        self.assertEqual(sent_cmds[-1], ("CLOSE-COORDINATOR-PROBE-SOCK", {"Family": "IPv4", "Port": "7444"}))
 
         # RST
-        with patch("tcppeer.coordinator.asyncio.open_connection", AsyncMock(side_effect=ConnectionRefusedError("refused"))):
-            policy = asyncio.run(coord._probe_inbound_policy(peer, "IPv4", "179.175.178.123", 26515, timeout=0.5))
+        with patch("tcppeer.coordinator.asyncio.sleep", AsyncMock()), \
+             patch("tcppeer.coordinator.asyncio.open_connection", AsyncMock(side_effect=ConnectionRefusedError("refused"))):
+            policy = asyncio.run(coord._probe_inbound_policy(peer, "IPv4", "179.175.178.123", 26515, timeout=0.5, local_port=7444))
         self.assertEqual(policy, "RST")
         self.assertEqual(peer.ipv4_inbound_policy, "RST")
 
         # DROP
-        with patch("tcppeer.coordinator.asyncio.open_connection", AsyncMock(side_effect=asyncio.TimeoutError())):
-            policy = asyncio.run(coord._probe_inbound_policy(peer, "IPv4", "179.175.178.123", 26515, timeout=0.1))
+        with patch("tcppeer.coordinator.asyncio.sleep", AsyncMock()), \
+             patch("tcppeer.coordinator.asyncio.open_connection", AsyncMock(side_effect=asyncio.TimeoutError())):
+            policy = asyncio.run(coord._probe_inbound_policy(peer, "IPv4", "179.175.178.123", 26515, timeout=0.1, local_port=7444))
         self.assertEqual(policy, "DROP")
         self.assertEqual(peer.ipv4_inbound_policy, "DROP")
+
+    def test_select_probe_port_prefers_7444(self) -> None:
+        from tcppeer.coordinator import Coordinator
+
+        self.assertEqual(Coordinator._select_probe_port([(7445, 50001), (7444, 41234)], 9999), (7444, 41234))
+        self.assertEqual(Coordinator._select_probe_port([(7445, 50001)], 9999), (7445, 50001))
+        self.assertEqual(Coordinator._select_probe_port([], 9999), (7444, 9999))
+        self.assertEqual(Coordinator._select_probe_port([], None), (7444, 7444))
 
 
 if __name__ == "__main__":

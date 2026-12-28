@@ -21,6 +21,10 @@ COMMANDS = frozenset(
         "TPAP-GET", "TPAP-REPLY",
         "BYE!", "BYE-ACK",
         "CONNECTION-DIED!!",
+        "START-COORDINATOR-PROBE-SOCK",
+        "CLOSE-COORDINATOR-PROBE-SOCK",
+        "COORDINATOR-PROBE-TEST",
+        "COORDINATOR-PROBE-OK",
         "UPDATE-UNDERLAY-IPS",
         "ERROR", "DISCONNECT",
     }
