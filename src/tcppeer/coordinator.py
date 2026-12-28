@@ -1543,7 +1543,7 @@ class Coordinator:
             )
             writer.write(ControlMessage("COORDINATOR-PROBE-TEST", {}).encode())
             await writer.drain()
-            reply = await asyncio.wait_for(read_control(reader), timeout=1.0)
+            reply = await asyncio.wait_for(read_control(reader), timeout=3.0)
             policy = "OPEN" if reply.command == "COORDINATOR-PROBE-OK" else ""
         except ConnectionRefusedError:
             policy = "RST"
