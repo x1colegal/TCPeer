@@ -2,6 +2,15 @@
 
 All notable changes to TCPeer are documented in this file.
 
+## [1.0-beta.147] - 2026-12-30
+
+### Fixed
+- Close only the VPN tunnel (`closeTunnelOnly()`) when the primary direct connection drops while `coordinatorSocket` is still alive (`PEER-LIST`, `CONNECTION-DIED!!`, `updateConnectedUsing()`, and `exchangePackets()` in `TcpPeerVpnService.kt`), keeping the coordinator and mesh alive so delayed `RST`s never tear down the coordinator; `establishTunnel()` automatically reactivates the VPN upon reconnect.
+- Fall back to the coordinator reconnect flow (`closeQuietly(coordinatorSocket)` + `activePrimaryTunToPeer?.cancel()`) if sending `PUNCH-READY` after `CONNECTION-DIED!!` fails.
+- Prioritize `"Connection lost; reconnecting on active network."` over `"The direct connection was lost. Reconnecting."` whenever the coordinator socket also died.
+- Show `"Direct punch received RST; retrying peer-to-peer connection."` on `RST` failures and `"Direct punch timed out; retrying peer-to-peer connection."` on timeouts during direct punches (`TcpPeerVpnService.kt`, `MainActivity.kt`).
+- Renew DHCPv6-PD every `15s` in `_pd_loop()` (`server.py`) and raise `COORDINATOR-PROBE-OK` reply timeout to `3.0s` (`coordinator.py`).
+
 ## [1.0-beta.146] - 2026-12-28
 
 ### Added

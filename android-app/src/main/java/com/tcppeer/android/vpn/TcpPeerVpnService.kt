@@ -1085,9 +1085,7 @@ class TcpPeerVpnService : VpnService() {
                         targetPeerId,
                         error.message ?: error.javaClass.simpleName,
                     )
-                    updateConnecting(
-                        "Attempt to direct connection failed ($directOpenFailures); retrying"
-                    )
+                    updateConnecting(directPunchRetryMessage(error))
 
                     Log.w(
                         TAG,
@@ -1484,16 +1482,18 @@ class TcpPeerVpnService : VpnService() {
                                     }
                                     val lostPrimaryDirect = directDead &&
                                         (targetEntry == null || targetEntry.transport == "-" || targetEntry.connectedUsing == "-")
+                                    val coordinatorAlive = coordinatorSocket?.takeUnless { it.isClosed } != null
+                                    val transitionedToNoDirect = lostPrimaryDirect && coordinatorAlive &&
+                                        (TcpPeerRuntime.state.value.status == ConnectionStatus.TCP4_DIRECT ||
+                                            TcpPeerRuntime.state.value.status == ConnectionStatus.TCP6_DIRECT)
                                     TcpPeerRuntime.update { state ->
-                                        val transitionedToNoDirect = lostPrimaryDirect &&
-                                            (state.status == ConnectionStatus.TCP4_DIRECT || state.status == ConnectionStatus.TCP6_DIRECT)
                                         if (transitionedToNoDirect) {
                                             state.copy(
                                                 status = ConnectionStatus.NO_DIRECT_CONNECTION,
                                                 endpoint = "-",
                                                 overlayIpv4 = "-",
                                                 overlayIpv6 = "-",
-                                                detail = "The direct connection was lost.",
+                                                detail = "The direct connection was lost. Reconnecting.",
                                                 connectedAtMillis = null,
                                                 devices = snapshot.sortedWith(
                                                     compareByDescending<NetworkDevice> { it.online }
@@ -1509,7 +1509,8 @@ class TcpPeerVpnService : VpnService() {
                                             )
                                         }
                                     }
-                                    if (lostPrimaryDirect) {
+                                    if (transitionedToNoDirect) {
+                                        closeTunnelOnly()
                                         updateNotification(ConnectionStatus.NO_DIRECT_CONNECTION)
                                     }
                                     listInProgress.set(false)
@@ -1585,27 +1586,33 @@ class TcpPeerVpnService : VpnService() {
                                     }
                                     val nextPort = rotateDirectPort(rotateFamily, activeDirectPorts[rotateFamily] ?: 7444, "connection-died")
                                     prepareDirectListener(nextPort, rotateFamily)
-                                    TcpPeerRuntime.update { state ->
-                                        state.copy(
-                                            status = ConnectionStatus.NO_DIRECT_CONNECTION,
-                                            endpoint = "-",
-                                            overlayIpv4 = "-",
-                                            overlayIpv6 = "-",
-                                            connectedAtMillis = null,
-                                            detail = "The direct connection was lost.",
-                                            devices = state.devices.map { d ->
-                                                if (d.peerId == diedPeer) d.copy(connectedUsing = "-", transport = "-") else d
-                                            },
-                                        )
-                                    }
-                                    updateNotification(ConnectionStatus.NO_DIRECT_CONNECTION)
-                                    if (!disconnectRequested.get() && !destroyed && activeServiceInstance.get() === this@TcpPeerVpnService) {
+                                    val coordinatorAlive = coordinatorSocket?.takeUnless { it.isClosed } != null
+                                    if (coordinatorAlive && !disconnectRequested.get() && !destroyed && activeServiceInstance.get() === this@TcpPeerVpnService) {
+                                        closeTunnelOnly()
+                                        TcpPeerRuntime.update { state ->
+                                            state.copy(
+                                                status = ConnectionStatus.NO_DIRECT_CONNECTION,
+                                                endpoint = "-",
+                                                overlayIpv4 = "-",
+                                                overlayIpv6 = "-",
+                                                connectedAtMillis = null,
+                                                detail = "The direct connection was lost. Reconnecting.",
+                                                devices = state.devices.map { d ->
+                                                    if (d.peerId == diedPeer) d.copy(connectedUsing = "-", transport = "-") else d
+                                                },
+                                            )
+                                        }
+                                        updateNotification(ConnectionStatus.NO_DIRECT_CONNECTION)
                                         Log.i(TAG, "Sending PUNCH-READY for peer_id=$diedPeer after CONNECTION-DIED!! (keeping coordinator session)")
                                         runCatching {
                                             writeCoordinatorControl(
                                                 controlOutput,
                                                 ControlMessage("PUNCH-READY", mapOf("Peer-ID" to diedPeer)),
                                             )
+                                        }.onFailure { writeError ->
+                                            Log.w(TAG, "Failed to send PUNCH-READY after CONNECTION-DIED!!; reconnecting coordinator", writeError)
+                                            closeQuietly(coordinatorSocket)
+                                            activePrimaryTunToPeer?.cancel()
                                         }
                                     }
                                 } else if (diedPeer.isNotEmpty()) {
@@ -1898,7 +1905,7 @@ class TcpPeerVpnService : VpnService() {
                 meshReconnectFailures[peerId] = failures
                 TcpPeerRuntime.update { state ->
                     if (state.status == ConnectionStatus.NO_DIRECT_CONNECTION) {
-                        state.copy(detail = "Attempt to direct connection failed ($failures); retrying")
+                        state.copy(detail = directPunchRetryMessage(error))
                     } else {
                         state
                     }
@@ -2252,9 +2259,11 @@ class TcpPeerVpnService : VpnService() {
     }
 
     private fun updateConnectedUsing(peerId: String, endpoint: String, transport: String?) {
+        val coordinatorAlive = coordinatorSocket?.takeUnless { it.isClosed } != null
         val primaryDead = endpoint == "-" &&
             peerId == activeVpnConfig?.targetPeerId &&
-            !disconnectRequested.get()
+            !disconnectRequested.get() &&
+            coordinatorAlive
         TcpPeerRuntime.update { state ->
             val updatedDevices = state.devices.map { device ->
                 if (device.peerId == peerId) device.copy(
@@ -2269,7 +2278,7 @@ class TcpPeerVpnService : VpnService() {
                     overlayIpv4 = "-",
                     overlayIpv6 = "-",
                     connectedAtMillis = null,
-                    detail = "The direct connection was lost.",
+                    detail = "The direct connection was lost. Reconnecting.",
                     devices = updatedDevices,
                 )
             } else if (
@@ -4005,6 +4014,7 @@ class TcpPeerVpnService : VpnService() {
                 val dropReason = if (elapsedMs < 15_000L) "primary-early-close" else "primary-reset-or-drop"
                 rotateDirectPort(primaryFamily, activeDirectPorts[primaryFamily] ?: 7444, dropReason)
                 if (stillOwner && keepSessionAlive) {
+                    closeTunnelOnly()
                     TcpPeerRuntime.update { state ->
                         state.copy(
                             status = ConnectionStatus.NO_DIRECT_CONNECTION,
@@ -4012,7 +4022,7 @@ class TcpPeerVpnService : VpnService() {
                             overlayIpv4 = "-",
                             overlayIpv6 = "-",
                             connectedAtMillis = null,
-                            detail = "The direct connection was lost.",
+                            detail = "The direct connection was lost. Reconnecting.",
                             devices = state.devices.map { d ->
                                 if (d.peerId == primaryPeerId) d.copy(connectedUsing = "-", transport = "-") else d
                             },
@@ -4020,9 +4030,20 @@ class TcpPeerVpnService : VpnService() {
                     }
                     updateNotification(ConnectionStatus.NO_DIRECT_CONNECTION)
                     notifyCoordinatorConnectionDied(primaryPeerId, dropReason)
-                    Log.w(TAG, "Primary direct connection lost ($dropReason); closing VPN tunnel immediately and reconnecting")
-                    closeQuietly(coordinatorSocket)
-                    tunToPeer.cancel()
+                    Log.w(TAG, "Primary direct connection lost ($dropReason); closed VPN tunnel, keeping coordinator session")
+                    val punchReadySent = coordinatorSocket?.takeUnless { it.isClosed }?.getOutputStream()?.let { output ->
+                        runCatching {
+                            writeCoordinatorControl(
+                                output,
+                                ControlMessage("PUNCH-READY", mapOf("Peer-ID" to primaryPeerId)),
+                            )
+                        }.isSuccess
+                    } ?: false
+                    if (!punchReadySent) {
+                        Log.w(TAG, "Failed to send PUNCH-READY after primary direct drop; reconnecting coordinator")
+                        closeQuietly(coordinatorSocket)
+                        tunToPeer.cancel()
+                    }
                 }
             }
             tunToPeer.cancel()
@@ -4523,6 +4544,23 @@ class TcpPeerVpnService : VpnService() {
         tunnelOutput = null
         closeQuietly(tunnel)
         tunnel = null
+    }
+
+    private fun directPunchRetryMessage(error: Throwable): String {
+        var current: Throwable? = error
+        while (current != null) {
+            val msg = current.message.orEmpty()
+            if (
+                msg.contains("ECONNREFUSED", ignoreCase = true) ||
+                msg.contains("ECONNRESET", ignoreCase = true) ||
+                msg.contains("refused", ignoreCase = true) ||
+                msg.contains("reset", ignoreCase = true)
+            ) {
+                return "Direct punch received RST; retrying peer-to-peer connection."
+            }
+            current = current.cause
+        }
+        return "Direct punch timed out; retrying peer-to-peer connection."
     }
 
     @Synchronized

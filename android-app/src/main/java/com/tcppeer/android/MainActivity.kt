@@ -1473,8 +1473,12 @@ private fun String.toFriendlyRuntimeDetail(): String = when {
         "Authenticating with coordinator and discovering endpoints."
     contains("waiting", ignoreCase = true) ->
         "Waiting for peer to be ready for direct punch."
+    contains("received rst", ignoreCase = true) ->
+        "Direct punch received RST; retrying peer-to-peer connection."
     contains("retry", ignoreCase = true) && contains("direct", ignoreCase = true) ->
         "Direct punch timed out; retrying peer-to-peer connection."
+    equals("The direct connection was lost. Reconnecting.", ignoreCase = true) ->
+        "The direct connection was lost. Reconnecting."
     contains("lost", ignoreCase = true) && contains("reconnect", ignoreCase = true) ->
         "Connection lost; reconnecting on active network."
     else -> this
