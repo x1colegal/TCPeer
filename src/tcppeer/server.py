@@ -3355,9 +3355,7 @@ class Server:
     async def _pd_loop(self) -> None:
         max_consecutive_failures = 3
         while True:
-            delegated = getattr(self, "_pd_delegated", None)
-            t1 = delegated.t1 if delegated is not None and delegated.t1 > 0 else 60
-            await asyncio.sleep(min(max(t1, 30), 300))
+            await asyncio.sleep(15)
             await self._refresh_pd_once(max_consecutive_failures)
 
     async def _refresh_pd_once(self, max_consecutive_failures: int = 3) -> None:
