@@ -2,6 +2,12 @@
 
 All notable changes to TCPeer are documented in this file.
 
+## [1.0-beta.148] - 2026-12-31
+
+### Fixed
+- Always reset `preferredPortOffsets` and initialize `activeDirectPorts` to the configured base port (`:7444`) on each fresh coordinator registration and in `closeResources()` (`TcpPeerVpnService.kt`), preventing rotated ports like `:7445` from persisting as the primary registered port across reconnects.
+- Retry every port (`7444..7451`) in `ipv4PortPool` / `ipv6PortPool` indefinitely during coordinator registration (`queryPoolPortIndefinitely()` in `TcpPeerVpnService.kt`) until all 8 ports are actually mapped and registered instead of silently skipping ports after 1 or 3 failed attempts.
+
 ## [1.0-beta.147] - 2026-12-30
 
 ### Fixed

@@ -620,8 +620,9 @@ class TcpPeerVpnService : VpnService() {
         if (observed.command != "ENDPOINT-INFO") throw ProtocolException("Coordinator did not report the TCP mapping")
         val coordProbePortV4 = observed.field("Probe-Port-IPv4")?.toIntOrNull()?.takeIf { it in 1..65535 } ?: 0
         val coordProbePortV6 = observed.field("Probe-Port-IPv6")?.toIntOrNull()?.takeIf { it in 1..65535 } ?: 0
-        activeDirectPorts[DirectFamily.IPV4] = preferredDirectPort(DirectFamily.IPV4, config.directPort)
-        activeDirectPorts[DirectFamily.IPV6] = preferredDirectPort(DirectFamily.IPV6, config.directPort)
+        preferredPortOffsets.clear()
+        activeDirectPorts[DirectFamily.IPV4] = config.directPort
+        activeDirectPorts[DirectFamily.IPV6] = config.directPort
         val coordinatorFamily = if (coordinator.inetAddress is Inet6Address) {
             DirectFamily.IPV6
         } else {
@@ -636,12 +637,32 @@ class TcpPeerVpnService : VpnService() {
         ipv6PortPool.clear()
         var endpointIpv4: PublicEndpoint? = null
         var endpointIpv6: PublicEndpoint? = null
+        suspend fun queryPoolPortIndefinitely(family: DirectFamily, port: Int): PublicEndpoint? {
+            while (
+                !disconnectRequested.get() &&
+                !destroyed &&
+                connectionGeneration.get() == generation &&
+                coordinatorSocket?.takeUnless { it.isClosed } != null
+            ) {
+                val result = queryPublicEndpoint(
+                    config,
+                    family,
+                    physicalNetwork,
+                    bindPort = port,
+                    maxAttempts = 3,
+                )
+                if (result != null) return result
+                Log.w(TAG, "Retrying endpoint pool query for ${familyLabel(family)} port=$port")
+                delay(250)
+            }
+            return null
+        }
         if (coordinatorFamily == DirectFamily.IPV4) {
             if (localIpv4.isNotEmpty()) {
                 endpointIpv4 = observedEndpoint
                 ipv4PortPool.add(config.directPort to observedEndpoint.port)
                 portPool.drop(1).forEach { port ->
-                    queryPublicEndpoint(config, DirectFamily.IPV4, physicalNetwork, bindPort = port, maxAttempts = 1)?.let {
+                    queryPoolPortIndefinitely(DirectFamily.IPV4, port)?.let {
                         ipv4PortPool.add(port to it.port)
                     }
                 }
@@ -651,20 +672,14 @@ class TcpPeerVpnService : VpnService() {
                 endpointIpv6 = observedEndpoint
                 ipv6PortPool.add(config.directPort to observedEndpoint.port)
                 portPool.drop(1).forEach { port ->
-                    queryPublicEndpoint(config, DirectFamily.IPV6, physicalNetwork, bindPort = port, maxAttempts = 3)?.let {
+                    queryPoolPortIndefinitely(DirectFamily.IPV6, port)?.let {
                         ipv6PortPool.add(port to it.port)
                     }
                 }
             }
             if (localIpv4.isNotEmpty()) {
-                orderedPortPool(DirectFamily.IPV4, config.directPort).forEachIndexed { idx, port ->
-                    queryPublicEndpoint(
-                        config,
-                        DirectFamily.IPV4,
-                        physicalNetwork,
-                        bindPort = port,
-                        maxAttempts = if (idx == 0) 12 else 3,
-                    )?.let {
+                orderedPortPool(DirectFamily.IPV4, config.directPort).forEach { port ->
+                    queryPoolPortIndefinitely(DirectFamily.IPV4, port)?.let {
                         if (endpointIpv4 == null) endpointIpv4 = it
                         ipv4PortPool.add(port to it.port)
                     }
@@ -4577,6 +4592,8 @@ class TcpPeerVpnService : VpnService() {
         meshPunchActive.clear()
         meshReadySentAt.clear()
         lastRstEndpoints.clear()
+        preferredPortOffsets.clear()
+        activeDirectPorts.clear()
         inFlightSockets.forEach(::closeQuietly)
         inFlightSockets.clear()
         closeEndpointMappingSockets()
