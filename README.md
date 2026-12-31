@@ -396,17 +396,18 @@ state transitions for joining a PeerNet and arranging direct peer-to-peer
 connections.
 
 TPCP runs over a persistent TCP control connection between each peer and the
-Coordinator. Messages are cleartext ASCII blocks terminated by an empty CRLF
-line. The first line contains the TPCP wire-version identifier and a command;
-the remaining lines contain command-specific `Name: Value` fields. The wire
-version is deliberately not fixed in this document because it can change as
-the control protocol evolves. Peers must use a mutually compatible version;
-an unsupported identifier is rejected instead of being interpreted as a
-different message format.
+Coordinator. Messages are ASCII blocks terminated by an empty CRLF line,
+encrypted end-to-end inside `AES-256-GCM` records after the `KEM-HELLO` /
+`KEM-REPLY` (`X25519MLKEM768`) handshake. The first line contains the TPCP
+wire-version identifier and a command; the remaining lines contain
+command-specific `Name: Value` fields. The wire version is deliberately not
+fixed in this document because it can change as the control protocol evolves.
+Peers must use a mutually compatible version; an unsupported identifier is
+rejected instead of being interpreted as a different message format.
 
 TPCP is responsible for:
 
-- Issuing authentication challenges and validating HMAC-SHA256 proofs
+- Performing the `X25519MLKEM768` handshake (`KEM-HELLO` / `KEM-REPLY`) and validating `AUTH` passwords inside the encrypted `AES-256-GCM` channel
 - Associating a Peer ID with an authenticated PeerNet
 - Registering device name, platform, role, local and mapped address candidates, and overlay address information
 - Reporting observed public IPv4 and IPv6 endpoints
@@ -418,11 +419,13 @@ TPCP is responsible for:
 - Maintaining control-connection liveness with keepalives
 - Reporting protocol errors and orderly disconnects
 
-The Secret Key is never included directly in a TPCP message. Authentication
-uses a Coordinator-provided nonce and an HMAC proof bound to the protocol
-identifier, PeerNet name, Peer ID, and nonce. This proves knowledge of the
-shared Secret Key, but it does not encrypt the control connection or provide
-confidentiality for its metadata.
+The Secret Key is never sent unencrypted. After `KEM-HELLO` / `KEM-REPLY`
+establishes the `X25519MLKEM768` shared secret, both sides derive directional
+`AES-256-GCM` keys with `HKDF-SHA256(salt=password, ikm=shared_secret,
+info=transcript_hash)`. Only inside that encrypted channel do peers exchange
+`AUTH` with the network password, which is verified in constant time. This
+protects confidentiality and integrity of both control metadata and tunneled
+data against passive observers and active MITM attackers.
 
 The Coordinator uses TPCP only as a control-plane rendezvous point. It can
 authenticate peers, observe their endpoints, select candidates, and tell both
@@ -433,12 +436,12 @@ data-plane path.
 
 TPCP primarily operates on the Coordinator control connection (`:7443`).
 
-When a direct peer connection is established on the direct TCP port pool (`:7444`–`:7451` by default, starting from `direct_port`), both peers first perform a mutual challenge-response authentication handshake directly over that TCP socket:
+When a direct peer connection is established on the direct TCP port pool (`:7444`–`:7451` by default, starting from `direct_port`), both peers first perform a symmetric post-quantum encrypted handshake directly over that TCP socket:
 
-1. Each peer sends an `AUTH` message containing a locally generated cryptographic random `Nonce` (32 bytes hex).
-2. Each peer verifies that the remote nonce is not empty and does not equal its own nonce (preventing reflection and echo attacks).
-3. Each peer sends an `AUTH-PROOF` message with the HMAC-SHA256 computed over the remote peer's nonce.
-4. Each peer verifies the remote `AUTH-PROOF`. If authentication succeeds, the direct TCP socket is adopted as the active Layer 3 tunnel.
+1. Each peer sends `KEM-HELLO` with its `Peer-ID`, `KEM-Alg: X25519MLKEM768`, `Cipher: AES-256-GCM`, and a fresh ephemeral `KEM-Pub` (`1216 bytes`: `ML-KEM-768 || X25519`).
+2. Role assignment is deterministic (`my_peer_id < remote_peer_id` is the initiator), safe under TCP Simultaneous-Open. The responder encapsulates to the initiator's public key and replies with `KEM-REPLY` (`KEM-CT`, `1120 bytes`).
+3. Both peers derive directional `AES-256-GCM` session keys using `HKDF-SHA256(salt=password, ikm=shared_secret, info=transcript_hash)` and wrap the socket in length-prefixed AEAD records (`[uint32_be length][ciphertext + 16B tag]`).
+4. Inside the encrypted channel, both peers exchange `AUTH` (`Peer-ID` and `Password`) and verify the password in constant time. Only then is the direct TCP socket adopted as the active Layer 3 tunnel.
 
 Once adopted, the direct data-plane connection additionally carries `PING`, `PONG`, `TPP-PING`, and `TPP-PONG` as top-level ASCII messages. Liveness messages detect expired NAT state and half-open connections; TPP messages measure the direct peer path.
 
@@ -480,21 +483,16 @@ If peers cannot establish the required direct connection, the coordinator does n
 
 # Authentication
 
-Peers belonging to the same TCPeer network share a Secret Key.
+Peers belonging to the same TCPeer network share a Secret Key (network password).
 
-The Secret Key itself is not transmitted as the authentication proof.
+TCPeer uses post-quantum hybrid **`X25519MLKEM768` + `AES-256-GCM`** encryption and password-bound authentication on **both** the coordinator control connection and **all** direct peer-to-peer/mesh connections:
 
-TCPeer uses HMAC-SHA256 challenge/response authentication on both the coordinator control connection and direct peer-to-peer connections:
+- **Coordinator control connection (`:7443`)**: The peer sends `KEM-HELLO` with a fresh ephemeral `X25519MLKEM768` public key (`1216 bytes`). The coordinator replies with `KEM-REPLY` (`1120-byte` ciphertext). Both sides derive directional `AES-256-GCM` keys with `HKDF-SHA256(salt=password, ikm=shared_secret, info=transcript_hash)`. The peer then sends `AUTH` (`Network`, `Peer-ID`, `Password`) **inside** the encrypted channel, and the coordinator verifies it in constant time.
+- **Direct peer-to-peer / mesh connections (`:7444`–`:7451`)**: Once the direct TCP socket connects, both peers run the symmetric `KEM-HELLO` / `KEM-REPLY` handshake (`my_peer_id < remote_peer_id` is the initiator), wrap the stream in `AES-256-GCM` records with monotonic 64-bit sequence nonces/AAD, and mutually exchange and verify `AUTH` (`Peer-ID`, `Password`) inside the encrypted channel before adopting the socket for VPN traffic.
 
-- **Coordinator control connection (`:7443`)**: The coordinator issues an `AUTH-CHALLENGE` with a cryptographically random 32-byte hex `Nonce`. The connecting peer responds with an `AUTH-PROOF` containing the HMAC-SHA256 digest bound to the protocol identifier, network name, peer ID, and nonce:
-  $$\text{HMAC-SHA256}(\text{Secret}, \texttt{"TPCP/2\\n" } \parallel \text{Network} \parallel \texttt{"\\n"} \parallel \text{Peer-ID} \parallel \texttt{"\\n"} \parallel \text{Nonce})$$
-- **Direct peer-to-peer connections (`:7444`)**: Once the direct TCP socket connects, both peers perform a mutual authentication handshake. Each peer sends an `AUTH` message containing its random `Nonce`, verifies that the peer's nonce does not match its own (preventing loopback/reflection attacks), and replies with an `AUTH-PROOF` computed over the remote peer's nonce. Only after both peers verify each other's proof is the socket adopted for VPN traffic.
+A fresh ephemeral `X25519MLKEM768` key pair is generated for every connection attempt on both the coordinator and direct P2P connections.
 
-A fresh nonce is used in authentication on every connection attempt on both the coordinator and direct P2P connections.
-
-This proves possession of the shared Secret Key.
-
-It does **not** encrypt the direct TCP stream.
+Because the network password is mixed into `HKDF-SHA256` as the salt alongside the transcript hash, an active MITM cannot derive the session keys or decrypt/forge traffic without knowing the Secret Key.
 
 ---
 
@@ -1812,13 +1810,13 @@ A typical TCPeer source tree contains:
 TCPeer/
 ├── android-app/
 │   └── src/main/java/com/tcppeer/android/
-│       ├── protocol/
+│   │   ├── crypto/
+│   │   ├── protocol/
 │       ├── ui/
 │       └── vpn/
 │
 ├── src/
 │   └── tcppeer/
-│       ├── auth.py
 │       ├── cli.py
 │       ├── config.py
 │       ├── configurator.py
@@ -1832,6 +1830,7 @@ TCPeer/
 │       ├── exit_node.py
 │       ├── packet.py
 │       ├── pd.py
+│       ├── pq_crypto.py
 │       ├── protocol.py
 │       ├── ra.py
 │       ├── server.py
@@ -1857,27 +1856,26 @@ TCPeer/
 
 # Security model
 
-TCPeer currently provides authentication but not data-plane encryption.
+TCPeer encrypts both control-plane and data-plane traffic end-to-end with post-quantum hybrid `X25519MLKEM768` + `AES-256-GCM`.
 
 ## Provided
 
 ```text
-Shared Secret Key
-HMAC-SHA256 authentication (coordinator and direct P2P)
-Fresh authentication challenge/nonce
+Shared Secret Key bound into HKDF-SHA256(salt=password, ikm=shared_secret, info=transcript_hash)
+Fresh ephemeral X25519MLKEM768 key exchange per connection (coordinator and direct P2P/mesh)
+AES-256-GCM authenticated encryption for control messages and tunneled IP packets
+64-bit monotonic sequence nonces and AAD per encrypted record
+Protection against passive eavesdropping and active MITM without the network password
+Constant-time password verification inside the encrypted channel
 Direct peer-to-peer transport
 ```
 
 ## Not provided
 
 ```text
-TLS on the direct tunnel
-Data-plane encryption
-Authenticated encryption of tunneled packets
-Traffic confidentiality from observers of the direct connection
+Outer TLS wrapper (TCPeer uses its own X25519MLKEM768 + AES-256-GCM framing)
+Per-peer asymmetric identity certificates / PKI (security relies on the shared network Secret Key)
 ```
-
-Applications requiring confidentiality should use end-to-end encrypted protocols.
 
 Examples:
 
