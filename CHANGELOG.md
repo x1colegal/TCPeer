@@ -2,7 +2,7 @@
 
 All notable changes to TCPeer are documented in this file.
 
-## [1.0-beta.149] - 2026-12-31
+## [1.0-beta.149] - 2026-12-31 — the BIGGEST update to TCPeer
 
 ### Added
 - Pure-Python (`src/tcppeer/pq_crypto.py`) and pure-Kotlin (`PqCrypto.kt`) post-quantum hybrid **`X25519MLKEM768`** key encapsulation (FIPS 203 `ML-KEM-768` + RFC 7748 `X25519` + FIPS 202 `SHA3`/`SHAKE`, **zero C / zero JNI / zero OpenSSL 3.5 dependency**).
