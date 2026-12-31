@@ -8,12 +8,12 @@ The coordinator does **not** relay tunneled traffic.
 
 Once a direct connection is established, original IPv4 and IPv6 packets are transferred directly between peers as a raw IP byte stream.
 
-> [!WARNING]
-> TCPeer is not an encrypted VPN.
+> [!IMPORTANT]
+> TCPeer encrypts **both** coordinator control connections and **all** direct P2P/mesh tunnels end-to-end with post-quantum hybrid **`X25519MLKEM768` + `AES-256-GCM`**.
 >
-> Authentication proves possession of the configured Secret Key using HMAC-SHA256 on both the coordinator and direct peer connections, while the direct TCP stream itself remains cleartext.
+> Key derivation uses anti-MITM **`HKDF-SHA256(salt=password, ikm=shared_secret, info=transcript_hash)`**, so even an active man-in-the-middle cannot decrypt or forge `AUTH`, control frames, or tunneled packets without knowing the network password.
 >
-> Applications should use their own encryption, such as HTTPS or SSH, when confidentiality is required.
+> Pure-Python (`src/tcppeer/pq_crypto.py`) and pure-Kotlin (`PqCrypto.kt`) implementations require **zero C / zero JNI / zero OpenSSL 3.5** dependencies. Legacy cleartext / HMAC-SHA256 `AUTH-CHALLENGE` / `AUTH-PROOF` modes have been completely removed.
 
 ---
 
@@ -26,7 +26,9 @@ TCPeer currently provides:
 - Coordinator-assisted peer discovery
 - Separate IPv4 and IPv6 endpoint registration
 - TCP simultaneous-open / TCP hole punching
-- HMAC-SHA256 Secret Key authentication (coordinator and direct P2P)
+- Post-quantum hybrid **`X25519MLKEM768` + `AES-256-GCM`** encryption (pure Python + pure Kotlin, zero C/JNI/OpenSSL 3.5) on both coordinator control and all P2P/mesh direct tunnels
+- Anti-MITM `HKDF-SHA256(salt=password, ikm=shared_secret, info=transcript_hash)` key derivation with constant-time `Password` verification inside the encrypted channel (no cleartext fallback, no legacy `AUTH-CHALLENGE`/`AUTH-PROOF`)
+- Coordinator-driven `Port-Guesses` only (clients never fabricate port guesses on EIM peers)
 - Raw IPv4 and IPv6 Layer 3 tunneling
 - In-band TPCP data-plane keepalive
 - Linux TUN interface

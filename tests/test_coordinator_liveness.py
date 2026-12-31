@@ -22,18 +22,34 @@ class CoordinatorLivenessTests(unittest.IsolatedAsyncioTestCase):
         writer = MagicMock()
         writer.drain = AsyncMock()
         writer.wait_closed = AsyncMock()
-        writer.get_extra_info.return_value = ("2001:db8::10", 50000)
+        writer.get_extra_info.side_effect = lambda key, default=None: ("2001:db8::10", 50000) if key == "peername" else default
         writer.is_closing.return_value = False
 
-        # AUTH, AUTH-PROOF, then both the normal read and liveness read time out.
+        # KEM-HELLO, encrypted AUTH, then both the normal read and liveness read time out.
+        from tcppeer.pq_crypto import (
+            CIPHER_ALG,
+            KEM_ALG,
+            AesGcmCipher,
+            decode_b64,
+            derive_session_keys,
+            encode_b64,
+            pq_decap,
+            pq_keygen,
+        )
         from tcppeer.protocol import ControlMessage
+        client_pk, client_sk = pq_keygen()
         messages = [
-            ControlMessage("AUTH", {"Network": "home", "Peer-ID": "phone"}),
-            ControlMessage("AUTH-PROOF", {"Proof": "invalid"}),
+            ControlMessage("KEM-HELLO", {
+                "KEM-Alg": KEM_ALG,
+                "KEM-Pub": encode_b64(client_pk),
+                "Cipher": CIPHER_ALG,
+                "Network": "home",
+                "Peer-ID": "phone",
+            }),
+            ControlMessage("AUTH", {"Network": "home", "Peer-ID": "phone", "Password": "secret"}),
         ]
 
-        # Authentication proof generation is outside this liveness regression;
-        # accept it here and drive the connection into the authenticated loop.
+        # Drive the connection into the authenticated loop.
         async def reads(*_args, **_kwargs):
             if messages:
                 return messages.pop(0)
@@ -41,7 +57,6 @@ class CoordinatorLivenessTests(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch("tcppeer.coordinator.read_control", side_effect=reads),
-            patch("tcppeer.coordinator.proof_matches", return_value=True),
             patch("tcppeer.coordinator.CONTROL_PONG_TIMEOUT_SECONDS", 0.01),
         ):
             await coordinator.handle_client(reader, writer)
@@ -49,7 +64,21 @@ class CoordinatorLivenessTests(unittest.IsolatedAsyncioTestCase):
         known = coordinator.known_peers[("home", "phone")]
         self.assertFalse(known.online)
         sent = b"".join(call.args[0] for call in writer.write.call_args_list)
-        self.assertIn(b"TPCP/2 PING\r\n", sent)
+        self.assertNotIn(b"TPCP/2 PING\r\n", sent)
+        header_end = sent.index(b"\r\n\r\n") + 4
+        kem_reply_text = sent[:header_end].decode("ascii")
+        kem_ct_b64 = next(line.split(": ", 1)[1] for line in kem_reply_text.splitlines() if line.startswith("KEM-CT: "))
+        kem_ct = decode_b64(kem_ct_b64)
+        k_c2s, k_s2c = derive_session_keys(pq_decap(kem_ct, client_sk), "secret", client_pk, kem_ct)
+        client_cipher = AesGcmCipher(send_key=k_c2s, recv_key=k_s2c)
+        pos = header_end
+        decrypted = bytearray()
+        while pos < len(sent):
+            length = int.from_bytes(sent[pos : pos + 4], "big")
+            pos += 4
+            decrypted.extend(client_cipher.decrypt_record(sent[pos : pos + length]))
+            pos += length
+        self.assertIn(b"TPCP/2 PING\r\n", decrypted)
         coordinator.store.close()
 
     async def test_pong_is_accepted_as_liveness_reply(self):

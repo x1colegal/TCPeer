@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import hmac
 from dataclasses import asdict, dataclass, field
 import logging
 import ipaddress
@@ -22,7 +23,17 @@ if __package__ in {None, ""}:
 
 from tcppeer.config import CoordinatorConfig, ConfigurationError
 from tcppeer.coordinator_state import CoordinatorStore
-from tcppeer.auth import proof_matches
+from tcppeer.pq_crypto import (
+    CIPHER_ALG,
+    KEM_ALG,
+    AesGcmCipher,
+    EncryptedStreamReader,
+    EncryptedStreamWriter,
+    decode_b64,
+    derive_session_keys,
+    encode_b64,
+    pq_encap,
+)
 from tcppeer.edm import classify_mapping, format_port_guesses, parse_port_guesses, predict_ports
 from tcppeer.protocol import ControlMessage, ProtocolError, read_control
 from tcppeer.transport import is_usable_ipv6
@@ -341,22 +352,49 @@ class Coordinator:
 
                 await self._run_with_control_liveness(writer, lambda: last_pong, read_endpoint_query(), "endpoint-query")
                 return
-            if auth.command != "AUTH":
-                raise ProtocolError("AUTH must be the first command")
+            if auth.command != "KEM-HELLO":
+                await self.send(writer, "AUTH-ERROR", Reason="X25519MLKEM768 + AES-256-GCM is required")
+                return
+            if (auth.get("KEM-Alg") or "") != KEM_ALG or (auth.get("Cipher") or "") != CIPHER_ALG:
+                await self.send(writer, "AUTH-ERROR", Reason="unsupported KEM or cipher")
+                return
             network = auth.get("Network") or ""
             peer_id = auth.get("Peer-ID") or ""
             secret = self.config.networks.get(network)
             if not peer_id or secret is None:
                 await self.send(writer, "AUTH-ERROR", Reason="invalid credentials")
                 return
-            nonce = secrets.token_hex(32)
-            await self.send(writer, "AUTH-CHALLENGE", Nonce=nonce, Algorithm="HMAC-SHA256")
-            proof = await read_control(reader, self.config.max_message_size)
-            if proof.command != "AUTH-PROOF" or not proof_matches(
-                secret, network, peer_id, nonce, proof.get("Proof") or "",
+            try:
+                kem_pub = decode_b64(auth.get("KEM-Pub") or "")
+                kem_ct, shared_secret = pq_encap(kem_pub)
+            except Exception:
+                await self.send(writer, "AUTH-ERROR", Reason="invalid KEM public key")
+                return
+            k_c2s, k_s2c = derive_session_keys(shared_secret, secret, kem_pub, kem_ct)
+            await self.send(
+                writer,
+                "KEM-REPLY",
+                **{
+                    "KEM-Alg": KEM_ALG,
+                    "KEM-CT": encode_b64(kem_ct),
+                    "Cipher": CIPHER_ALG,
+                },
+            )
+            cipher = AesGcmCipher(send_key=k_s2c, recv_key=k_c2s)
+            reader = EncryptedStreamReader(reader, cipher)
+            writer = EncryptedStreamWriter(writer, cipher)
+            enc_auth = await read_control(reader, self.config.max_message_size)
+            if enc_auth.command != "AUTH":
+                await self.send(writer, "AUTH-ERROR", Reason="AUTH expected inside encrypted channel")
+                return
+            if (
+                (enc_auth.get("Network") or "") != network
+                or (enc_auth.get("Peer-ID") or "") != peer_id
+                or not hmac.compare_digest((enc_auth.get("Password") or "").encode("utf-8"), secret.encode("utf-8"))
             ):
                 await self.send(writer, "AUTH-ERROR", Reason="invalid credentials")
                 return
+            encrypted = True
             key = (network, peer_id)
             old = self.peers.get(key)
             if old is not None:
@@ -376,7 +414,13 @@ class Coordinator:
             known.last_seen = int(time.time())
             self.known_peers[key] = known
             self._persist(known)
-            LOG.info("Peer %s authenticated on network %s from %s", peer_id, network, observed_address)
+            LOG.info(
+                "Peer %s authenticated on network %s from %s (%s)",
+                peer_id,
+                network,
+                observed_address,
+                f"{KEM_ALG}+{CIPHER_ALG}",
+            )
             await self.send(writer, "AUTH-OK", **{"Peer-ID": peer_id})
             ep_fields = {"Address": observed_address, "Port": str(observed_port)}
             if self._probe_port_v4:

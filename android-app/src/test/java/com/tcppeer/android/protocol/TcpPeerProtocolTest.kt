@@ -32,16 +32,6 @@ class TcpPeerProtocolTest {
     }
 
     @Test
-    fun authProofDoesNotExposeSecret() {
-        val proof = AuthProof.create("visible-secret", "home", "android", "abc123")
-        assertEquals(64, proof.length)
-        assertFalse(proof.contains("visible-secret"))
-        assertEquals(proof, AuthProof.create("visible-secret", "home", "android", "abc123"))
-        assertTrue(AuthProof.verify("visible-secret", "home", "android", "abc123", proof))
-        assertFalse(AuthProof.verify("wrong-secret", "home", "android", "abc123", proof))
-    }
-
-    @Test
     fun binaryIpv4AndIpv6RoundTrip() {
         listOf(4, 6).forEach { version ->
             val packet = ByteArray(64).also {

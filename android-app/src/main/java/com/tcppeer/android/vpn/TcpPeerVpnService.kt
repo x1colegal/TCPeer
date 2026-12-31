@@ -28,9 +28,13 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.tcppeer.android.MainActivity
 import com.tcppeer.android.R
+import com.tcppeer.android.crypto.AesGcmCipher
+import com.tcppeer.android.crypto.EncryptedInputStream
+import com.tcppeer.android.crypto.EncryptedOutputStream
+import com.tcppeer.android.crypto.PqCrypto
 import com.tcppeer.android.protocol.AddressNegotiation
-import com.tcppeer.android.protocol.AuthProof
 import com.tcppeer.android.protocol.EdmPredictor
+import java.security.MessageDigest
 import com.tcppeer.android.protocol.ControlMessage
 import com.tcppeer.android.protocol.DirectFamily
 import com.tcppeer.android.protocol.ProtocolException
@@ -342,7 +346,7 @@ class TcpPeerVpnService : VpnService() {
         if (displayName.length !in 1..64 || displayName.any { it.code !in 32..126 }) return
         serviceScope.launch {
             runCatching {
-                coordinatorSocket?.takeUnless { it.isClosed }?.getOutputStream()?.let { output ->
+                activeCoordinatorOutput?.takeIf { coordinatorSocket?.takeUnless { s -> s.isClosed } != null }?.let { output ->
                     writeCoordinatorControl(output, ControlMessage("PEER-INFO", linkedMapOf(
                         "Action" to "Rename", "Device-Name" to displayName,
                     )))
@@ -516,7 +520,7 @@ class TcpPeerVpnService : VpnService() {
             .replace('\n', ' ')
             .take(300)
         runCatching {
-            coordinatorSocket?.takeUnless { it.isClosed }?.getOutputStream()?.let { output ->
+            activeCoordinatorOutput?.takeIf { coordinatorSocket?.takeUnless { s -> s.isClosed } != null }?.let { output ->
                 writeCoordinatorControl(output, ControlMessage("PEER-INFO", linkedMapOf(
                     "Action" to "Client-Error",
                     "Detail" to detail,
@@ -596,26 +600,41 @@ class TcpPeerVpnService : VpnService() {
             generation,
             openCoordinator(config, localIpv6.isNotEmpty(), physicalNetwork, localIpv6.firstOrNull()),
         )
-        val controlInput = coordinator.getInputStream()
-        val controlOutput = coordinator.getOutputStream()
+        var controlInput: java.io.InputStream = coordinator.getInputStream()
+        var controlOutput: java.io.OutputStream = coordinator.getOutputStream()
         activeCoordinatorOutput = controlOutput
 
-        updateConnecting("Authenticating with coordinator and discovering endpoints.")
-        writeCoordinatorControl(controlOutput, ControlMessage("AUTH", linkedMapOf(
+        updateConnecting("Authenticating with coordinator (X25519MLKEM768 + AES-256-GCM).")
+        val kemKeyPair = PqCrypto.keygen()
+        writeCoordinatorControl(controlOutput, ControlMessage("KEM-HELLO", linkedMapOf(
+            "KEM-Alg" to PqCrypto.KEM_ALG,
+            "KEM-Pub" to PqCrypto.encodeB64(kemKeyPair.pk),
+            "Cipher" to PqCrypto.CIPHER_ALG,
             "Network" to config.network,
             "Peer-ID" to config.peerId,
         )))
-        val challenge = TcpPeerProtocol.readControl(controlInput)
-        if (challenge.command != "AUTH-CHALLENGE") {
-            throw ProtocolException(challenge.field("Reason") ?: "Coordinator did not issue an authentication challenge")
+        val kemReply = TcpPeerProtocol.readControl(controlInput)
+        if (kemReply.command != "KEM-REPLY") {
+            throw ProtocolException(kemReply.field("Reason") ?: "Coordinator rejected KEM-HELLO")
         }
-        writeCoordinatorControl(controlOutput, ControlMessage("AUTH-PROOF", linkedMapOf(
-            "Proof" to AuthProof.create(config.secret, config.network, config.peerId, challenge.field("Nonce").orEmpty()),
+        val kemCt = PqCrypto.decodeB64(kemReply.field("KEM-CT").orEmpty())
+        val sharedSecret = PqCrypto.decap(kemCt, kemKeyPair.sk)
+        val sessionKeys = PqCrypto.deriveSessionKeys(sharedSecret, config.secret, kemKeyPair.pk, kemCt)
+        val coordinatorCipher = AesGcmCipher(sendKey = sessionKeys.c2s, recvKey = sessionKeys.s2c)
+        controlInput = EncryptedInputStream(controlInput, coordinatorCipher)
+        controlOutput = EncryptedOutputStream(controlOutput, coordinatorCipher)
+        activeCoordinatorOutput = controlOutput
+
+        writeCoordinatorControl(controlOutput, ControlMessage("AUTH", linkedMapOf(
+            "Network" to config.network,
+            "Peer-ID" to config.peerId,
+            "Password" to config.secret,
         )))
         val authentication = TcpPeerProtocol.readControl(controlInput)
         if (authentication.command != "AUTH-OK") {
             throw ProtocolException(authentication.field("Reason") ?: "Coordinator authentication failed")
         }
+        Log.i(TAG, "Authenticated to coordinator using ${PqCrypto.KEM_ALG} + ${PqCrypto.CIPHER_ALG}")
         val observed = TcpPeerProtocol.readControl(controlInput)
         if (observed.command != "ENDPOINT-INFO") throw ProtocolException("Coordinator did not report the TCP mapping")
         val coordProbePortV4 = observed.field("Probe-Port-IPv4")?.toIntOrNull()?.takeIf { it in 1..65535 } ?: 0
@@ -1000,7 +1019,9 @@ class TcpPeerVpnService : VpnService() {
             }
             var directOpenFailures = 0
             while (true) {
-                updateConnecting("Waiting for $targetPeerId to become ready.")
+                if (directOpenFailures == 0) {
+                    updateConnecting("Waiting for $targetPeerId to become ready.")
+                }
                 writeCoordinatorControl(controlOutput, ControlMessage("PUNCH-READY", mapOf(
                     "Peer-ID" to targetPeerId,
                 )))
@@ -1043,15 +1064,7 @@ class TcpPeerVpnService : VpnService() {
                     ?: throw ProtocolException("PUNCH-GO has no valid port")
 
                 val portGuesses = if (punch.field("Path") != "Local") {
-                    val base = EdmPredictor.parsePortGuesses(punch.field("Port-Guesses")).filter { it != peerPort }
-                    val rst = lastRstEndpoints[targetPeerId]
-                    val targetIp = address.hostAddress?.substringBefore('%').orEmpty()
-                    if (rst != null && rst.first == targetIp && rst.second != peerPort && rst.second !in base) {
-                        Log.i(TAG, "Prepending last RST port ${rst.second} for $targetPeerId ($targetIp)")
-                        listOf(rst.second) + base
-                    } else {
-                        base
-                    }
+                    EdmPredictor.parsePortGuesses(punch.field("Port-Guesses")).filter { it != peerPort }
                 } else {
                     emptyList()
                 }
@@ -1116,13 +1129,20 @@ class TcpPeerVpnService : VpnService() {
         }
         // Keep all endpoint mapping sockets in the port pool alive so mesh
         // peers and fallback punches have pre-warmed NAT/NAPT66 mappings ready.
-        val directInput = direct.getInputStream()
-        val directOutput = direct.getOutputStream()
-        direct.soTimeout = 5_000
-        val directNonce = AuthProof.generateNonce()
+        direct.soTimeout = 15_000
+        val primaryP2p = PqCrypto.handshakeP2p(
+            rawInput = direct.getInputStream(),
+            rawOutput = direct.getOutputStream(),
+            myPeerId = config.peerId,
+            secret = config.secret,
+            readControl = TcpPeerProtocol::readControl,
+            writeControl = TcpPeerProtocol::writeControl,
+        )
+        val directInput = primaryP2p.input
+        val directOutput = primaryP2p.output
         TcpPeerProtocol.writeControl(directOutput, ControlMessage("AUTH", linkedMapOf(
             "Peer-ID" to config.peerId,
-            "Nonce" to directNonce,
+            "Password" to config.secret,
         )))
         val peerInfo = TcpPeerProtocol.readControl(directInput)
         if (peerInfo.command != "AUTH") {
@@ -1132,18 +1152,8 @@ class TcpPeerVpnService : VpnService() {
         if (remotePeerId != null && remotePeerId != targetPeerId) {
             throw ProtocolException("Direct peer identity mismatch: expected $targetPeerId, got $remotePeerId")
         }
-        val peerNonce = peerInfo.field("Nonce").orEmpty()
-        if (peerNonce.isEmpty() || peerNonce == directNonce) {
-            throw ProtocolException("Direct peer authentication challenge failed")
-        }
-        TcpPeerProtocol.writeControl(directOutput, ControlMessage("AUTH-PROOF", linkedMapOf(
-            "Proof" to AuthProof.create(config.secret, config.network, config.peerId, peerNonce),
-        )))
-        val peerAuth = TcpPeerProtocol.readControl(directInput)
-        if (
-            peerAuth.command != "AUTH-PROOF" ||
-            !AuthProof.verify(config.secret, config.network, targetPeerId, directNonce, peerAuth.field("Proof").orEmpty())
-        ) {
+        val peerPassword = peerInfo.field("Password").orEmpty()
+        if (!MessageDigest.isEqual(peerPassword.toByteArray(Charsets.UTF_8), config.secret.toByteArray(Charsets.UTF_8))) {
             throw ProtocolException("Direct peer authentication failed")
         }
 
@@ -1870,18 +1880,19 @@ class TcpPeerVpnService : VpnService() {
         if (punchDelayMillis > 0) delay(punchDelayMillis)
         val activeLocalPort = punch.field("Local-Port")?.toIntOrNull()
             ?: (activeDirectPorts[family] ?: config.directPort)
-        val baseGuesses = if (punch.field("Path") != "Local") {
+        val portGuesses = if (punch.field("Path") != "Local") {
             EdmPredictor.parsePortGuesses(punch.field("Port-Guesses")).filter { it != port }
         } else {
             emptyList()
         }
-        val rstEntry = lastRstEndpoints[peerId]
-        val remoteIp = address.hostAddress?.substringBefore('%').orEmpty()
-        val portGuesses = if (rstEntry != null && rstEntry.first == remoteIp && rstEntry.second != port && rstEntry.second !in baseGuesses) {
-            Log.i(TAG, "Prepending last RST port ${rstEntry.second} for $peerId ($remoteIp)")
-            listOf(rstEntry.second) + baseGuesses
-        } else {
-            baseGuesses
+        if (peerId == config.targetPeerId) {
+            TcpPeerRuntime.update { state ->
+                if (state.status == ConnectionStatus.NO_DIRECT_CONNECTION) {
+                    state.copy(detail = "Opening a direct ${family.name.replace("IPV", "TCP")} connection (:$port).")
+                } else {
+                    state
+                }
+            }
         }
         val socket = try {
             directPunchMutex.withLock {
@@ -1931,13 +1942,20 @@ class TcpPeerVpnService : VpnService() {
             return
         }
         try {
-            socket.soTimeout = 5_000
-            val input = BufferedInputStream(socket.getInputStream(), DIRECT_STREAM_BUFFER_BYTES)
-            val output = socket.getOutputStream()
-            val myNonce = AuthProof.generateNonce()
+            socket.soTimeout = 15_000
+            val meshP2p = PqCrypto.handshakeP2p(
+                rawInput = BufferedInputStream(socket.getInputStream(), DIRECT_STREAM_BUFFER_BYTES),
+                rawOutput = socket.getOutputStream(),
+                myPeerId = config.peerId,
+                secret = config.secret,
+                readControl = TcpPeerProtocol::readControl,
+                writeControl = TcpPeerProtocol::writeControl,
+            )
+            val input = meshP2p.input
+            val output = meshP2p.output
             TcpPeerProtocol.writeControl(output, ControlMessage("AUTH", linkedMapOf(
                 "Peer-ID" to config.peerId,
-                "Nonce" to myNonce,
+                "Password" to config.secret,
             )))
             val peerInfo = TcpPeerProtocol.readControl(input)
             if (peerInfo.command != "AUTH") {
@@ -1947,18 +1965,8 @@ class TcpPeerVpnService : VpnService() {
             if (remotePeerId != null && remotePeerId != peerId) {
                 throw ProtocolException("Direct mesh peer identity mismatch: expected $peerId, got $remotePeerId")
             }
-            val peerNonce = peerInfo.field("Nonce").orEmpty()
-            if (peerNonce.isEmpty() || peerNonce == myNonce) {
-                throw ProtocolException("Direct mesh peer authentication challenge failed")
-            }
-            TcpPeerProtocol.writeControl(output, ControlMessage("AUTH-PROOF", linkedMapOf(
-                "Proof" to AuthProof.create(config.secret, config.network, config.peerId, peerNonce),
-            )))
-            val peerAuth = TcpPeerProtocol.readControl(input)
-            if (
-                peerAuth.command != "AUTH-PROOF" ||
-                !AuthProof.verify(config.secret, config.network, peerId, myNonce, peerAuth.field("Proof").orEmpty())
-            ) {
+            val peerPassword = peerInfo.field("Password").orEmpty()
+            if (!MessageDigest.isEqual(peerPassword.toByteArray(Charsets.UTF_8), config.secret.toByteArray(Charsets.UTF_8))) {
                 throw ProtocolException("Direct mesh peer authentication failed")
             }
             // The handshake timeout must not become an idle lifetime for the
@@ -2083,9 +2091,17 @@ class TcpPeerVpnService : VpnService() {
         var peerId = "unknown"
         var output: java.io.OutputStream? = null
         try {
-            socket.soTimeout = 5_000
-            val input = BufferedInputStream(socket.getInputStream(), DIRECT_STREAM_BUFFER_BYTES)
-            output = socket.getOutputStream()
+            socket.soTimeout = 15_000
+            val acceptedP2p = PqCrypto.handshakeP2p(
+                rawInput = BufferedInputStream(socket.getInputStream(), DIRECT_STREAM_BUFFER_BYTES),
+                rawOutput = socket.getOutputStream(),
+                myPeerId = config.peerId,
+                secret = config.secret,
+                readControl = TcpPeerProtocol::readControl,
+                writeControl = TcpPeerProtocol::writeControl,
+            )
+            val input = acceptedP2p.input
+            output = acceptedP2p.output
             val remoteHost = socket.inetAddress?.hostAddress?.substringBefore('%').orEmpty()
             val remotePort = socket.port
             val peerInfo = TcpPeerProtocol.readControl(input)
@@ -2097,26 +2113,14 @@ class TcpPeerVpnService : VpnService() {
                 throw ProtocolException("Accepted mesh peer did not provide Peer-ID")
             }
             peerId = remotePeerId
-            val peerNonce = peerInfo.field("Nonce").orEmpty()
-            val myNonce = AuthProof.generateNonce()
-            if (peerNonce.isEmpty() || peerNonce == myNonce) {
-                throw ProtocolException("Accepted mesh peer authentication challenge failed")
+            val peerPassword = peerInfo.field("Password").orEmpty()
+            if (!MessageDigest.isEqual(peerPassword.toByteArray(Charsets.UTF_8), config.secret.toByteArray(Charsets.UTF_8))) {
+                throw ProtocolException("Accepted mesh peer authentication failed: invalid password for $peerId")
             }
             TcpPeerProtocol.writeControl(output, ControlMessage("AUTH", linkedMapOf(
                 "Peer-ID" to config.peerId,
-                "Nonce" to myNonce,
+                "Password" to config.secret,
             )))
-            TcpPeerProtocol.writeControl(output, ControlMessage("AUTH-PROOF", linkedMapOf(
-                "Proof" to AuthProof.create(config.secret, config.network, config.peerId, peerNonce),
-            )))
-            val peerAuth = TcpPeerProtocol.readControl(input)
-            if (peerAuth.command != "AUTH-PROOF") {
-                throw ProtocolException("Accepted mesh peer authentication failed")
-            }
-            val peerProof = peerAuth.field("Proof").orEmpty()
-            if (!AuthProof.verify(config.secret, config.network, peerId, myNonce, peerProof)) {
-                throw ProtocolException("Accepted mesh peer authentication failed: invalid proof for $peerId")
-            }
             if (remotePort > 0) {
                 meshPeerByEndpoint["$remoteHost:$remotePort"] = peerId
             }
@@ -2658,7 +2662,7 @@ class TcpPeerVpnService : VpnService() {
     }
 
     private fun notifyCoordinatorPunchSuccess(peerId: String) {
-        coordinatorSocket?.takeUnless { it.isClosed }?.getOutputStream()?.let { output ->
+        activeCoordinatorOutput?.takeIf { coordinatorSocket?.takeUnless { s -> s.isClosed } != null }?.let { output ->
             try {
                 writeCoordinatorControl(output, ControlMessage("PUNCH-SUCCESS", mapOf("Peer-ID" to peerId)))
                 Log.i(TAG, "Sent PUNCH-SUCCESS for peer_id=$peerId to coordinator")
@@ -2669,7 +2673,7 @@ class TcpPeerVpnService : VpnService() {
     }
 
     private fun notifyCoordinatorPunchFailed(peerId: String, reason: String = "") {
-        coordinatorSocket?.takeUnless { it.isClosed }?.getOutputStream()?.let { output ->
+        activeCoordinatorOutput?.takeIf { coordinatorSocket?.takeUnless { s -> s.isClosed } != null }?.let { output ->
             try {
                 val fields = linkedMapOf("Peer-ID" to peerId)
                 val cleanReason = reason.replace('\r', ' ').replace('\n', ' ').trim().take(240)
@@ -2742,7 +2746,7 @@ class TcpPeerVpnService : VpnService() {
     }
 
     private fun notifyCoordinatorConnectionDied(peerId: String, reason: String = "") {
-        coordinatorSocket?.takeUnless { it.isClosed }?.getOutputStream()?.let { output ->
+        activeCoordinatorOutput?.takeIf { coordinatorSocket?.takeUnless { s -> s.isClosed } != null }?.let { output ->
             try {
                 val fields = linkedMapOf("Peer-ID" to peerId)
                 val cleanReason = reason.replace('\r', ' ').replace('\n', ' ').trim().take(240)
@@ -2773,7 +2777,7 @@ class TcpPeerVpnService : VpnService() {
         notifyCoordinatorConnectionDied(peerId, dropReason)
         meshReadySentAt.remove(peerId)
         if (shouldRequestMeshPunch(peerId)) {
-            coordinatorSocket?.takeUnless { it.isClosed }?.getOutputStream()?.let { output ->
+            activeCoordinatorOutput?.takeIf { coordinatorSocket?.takeUnless { s -> s.isClosed } != null }?.let { output ->
                 try {
                     writeCoordinatorControl(
                         output,
@@ -3133,8 +3137,12 @@ class TcpPeerVpnService : VpnService() {
                             closeQuietly(socket)
                             val isRefused = error is java.net.ConnectException ||
                                 error.message?.contains("ECONNREFUSED", ignoreCase = true) == true
-                            if (isRefused && (deadlineMs - android.os.SystemClock.elapsedRealtime()) > 250L && !winner.isCompleted) {
-                                delay(200L)
+                            val isPortBusy = isPortConflictOrUnavailable(error)
+                            if (isPortBusy) {
+                                closeDirectListener(family)
+                            }
+                            if ((isRefused || isPortBusy) && (deadlineMs - android.os.SystemClock.elapsedRealtime()) > 250L && !winner.isCompleted) {
+                                delay(if (isPortBusy) 100L else 200L)
                                 continue
                             }
                             return@launch
@@ -4046,7 +4054,7 @@ class TcpPeerVpnService : VpnService() {
                     updateNotification(ConnectionStatus.NO_DIRECT_CONNECTION)
                     notifyCoordinatorConnectionDied(primaryPeerId, dropReason)
                     Log.w(TAG, "Primary direct connection lost ($dropReason); closed VPN tunnel, keeping coordinator session")
-                    val punchReadySent = coordinatorSocket?.takeUnless { it.isClosed }?.getOutputStream()?.let { output ->
+                    val punchReadySent = activeCoordinatorOutput?.takeIf { coordinatorSocket?.takeUnless { s -> s.isClosed } != null }?.let { output ->
                         runCatching {
                             writeCoordinatorControl(
                                 output,

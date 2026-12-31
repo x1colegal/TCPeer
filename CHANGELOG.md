@@ -2,6 +2,26 @@
 
 All notable changes to TCPeer are documented in this file.
 
+## [1.0-beta.149] - 2026-12-31
+
+### Added
+- Pure-Python (`src/tcppeer/pq_crypto.py`) and pure-Kotlin (`PqCrypto.kt`) post-quantum hybrid **`X25519MLKEM768`** key encapsulation (FIPS 203 `ML-KEM-768` + RFC 7748 `X25519` + FIPS 202 `SHA3`/`SHAKE`, **zero C / zero JNI / zero OpenSSL 3.5 dependency**).
+- Full-channel **`AES-256-GCM`** encryption (length-prefixed AEAD records with 64-bit monotonic sequence nonces and anti-MITM `HKDF-SHA256(salt=password, ikm=shared_secret, info=transcript_hash)`) on **both coordinator control AND all P2P/mesh direct tunnels** (including `AUTH`, `TPAP`, keepalives, `BYE!`, and all TUN data-plane IP packets).
+- Symmetric `KEM-HELLO` / `KEM-REPLY` P2P handshake (role chosen deterministically by `my_peer_id < remote_peer_id`, safe under Simultaneous-Open).
+
+### Changed
+- Enforce `X25519MLKEM768 + AES-256-GCM` on coordinator and P2P connections with no cleartext fallback (removed optional `TCPPEER_CLEARTEXT` mode in `server.py`).
+- Removed legacy HMAC-SHA256 `AUTH-CHALLENGE` / `AUTH-PROOF` (`src/tcppeer/auth.py`, `AuthProof.kt`, and `protocol.py`), authenticating peers with constant-time `Password` verification directly inside the encrypted `AES-256-GCM` channel.
+
+### Fixed
+- Fixed FIPS 202 `KECCAK_RC` round constants in `PqCrypto.kt` (including round 21 `0x8000000000008080`) so pure-Kotlin `SHA3`/`SHAKE` matches Python stdlib `hashlib` byte-for-byte.
+- Removed duplicate `pq_handshake_p2p_async()` call in `_accept_direct()` (`server.py`).
+- Increased `_try_exact()` timeout from `4.0s` to `12.0s` (`server.py`) so concurrent EDM guess windows do not abort exact-port Simultaneous-Open handshakes early.
+- Removed `last_rst` port-guess prepends in `server.py` and `TcpPeerVpnService.kt` so clients strictly use only the exact port and coordinator-provided `Port-Guesses` (never forcing EIM peers into EDM mode).
+- Retry `EADDRINUSE` (`isPortConflictOrUnavailable`) inside `raceDirectWithEdmGuesses()` (`TcpPeerVpnService.kt`) instead of failing immediately.
+- Increased P2P `X25519MLKEM768` handshake `soTimeout` from `5s` to `15s` in `runConnection()`, `connectMeshPeer()`, and `handleAcceptedMeshSocket()` (`TcpPeerVpnService.kt`).
+- Keep `directPunchRetryMessage(error)` visible across retries in `runConnection()` and update `detail` to `"Opening a direct TCP6/TCP4 connection (:$port)."` when `connectMeshPeer()` starts from `NO_DIRECT_CONNECTION`.
+
 ## [1.0-beta.148] - 2026-12-31
 
 ### Fixed

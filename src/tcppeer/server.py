@@ -8,6 +8,7 @@ from collections import deque
 import contextlib
 import errno
 import fcntl
+import hmac
 import ipaddress
 import logging
 import os
@@ -38,7 +39,19 @@ from tcppeer.address_negotiation import (
     parse_tpap_reply_ipv6,
 )
 from tcppeer.config import ConfigurationError, ServerConfig
-from tcppeer.auth import authentication_proof, proof_matches
+from tcppeer.pq_crypto import (
+    CIPHER_ALG,
+    KEM_ALG,
+    AesGcmCipher,
+    EncryptedStreamReader,
+    EncryptedStreamWriter,
+    decode_b64,
+    derive_session_keys,
+    encode_b64,
+    pq_decap,
+    pq_handshake_p2p_async,
+    pq_keygen,
+)
 from tcppeer.dns import discover_upstream_dns
 from tcppeer.edm import classify_endpoint_mapping, classify_mapping, format_port_guesses, parse_port_guesses, predict_ports
 from tcppeer.exit_node import ExitNodeFirewall
@@ -833,33 +846,30 @@ class Server:
                 self._sockname_text(writer),
                 self._peername_text(writer),
             )
+            reader, writer, _kem_peer_id = await pq_handshake_p2p_async(
+                reader,
+                writer,
+                self.config.peer_id,
+                self.config.secret,
+                read_control_fn=read_control,
+                control_msg_cls=ControlMessage,
+                timeout=CONTROL_REPLY_TIMEOUT_SECONDS,
+            )
             info = await asyncio.wait_for(read_control(reader), timeout=CONTROL_REPLY_TIMEOUT_SECONDS)
             if info.command != "AUTH":
                 raise ProtocolError("invalid direct peer handshake")
             peer_id = info.get("Peer-ID") or ""
-            peer_nonce = info.get("Nonce") or ""
-            if not peer_id or not peer_nonce:
-                raise ProtocolError("invalid direct peer handshake fields")
-            my_nonce = secrets.token_hex(32)
-            if peer_nonce == my_nonce:
-                raise ProtocolError("invalid direct peer authentication challenge")
+            peer_password = info.get("Password") or ""
+            if not peer_id or not hmac.compare_digest(
+                peer_password.encode("utf-8"), self.config.secret.encode("utf-8"),
+            ):
+                raise ProtocolError("direct peer authentication failed")
             actual_family = direct_socket.family
             writer.write(ControlMessage("AUTH", {
                 "Peer-ID": self.config.peer_id,
-                "Nonce": my_nonce,
-            }).encode())
-            writer.write(ControlMessage("AUTH-PROOF", {
-                "Proof": authentication_proof(
-                    self.config.secret, self.config.network, self.config.peer_id, peer_nonce,
-                ),
+                "Password": self.config.secret,
             }).encode())
             await writer.drain()
-            peer_auth = await asyncio.wait_for(read_control(reader), timeout=CONTROL_REPLY_TIMEOUT_SECONDS)
-            if peer_auth.command != "AUTH-PROOF":
-                raise ProtocolError("direct peer authentication failed")
-            peer_proof = peer_auth.get("Proof") or ""
-            if not proof_matches(self.config.secret, self.config.network, peer_id, my_nonce, peer_proof):
-                raise ProtocolError("direct peer authentication failed")
             endpoint = writer.get_extra_info("peername") or ("unknown", 0)
             await self._adopt_direct(
                 reader,
@@ -1082,23 +1092,35 @@ class Server:
     async def _control_session(self) -> None:
         self._refresh_direct_bind_addresses()
         reader, writer = await self._open_coordinator_connection()
-        self._coordinator_writer = writer
-        writer.write(ControlMessage("AUTH", {
+        kem_pub, kem_sk = pq_keygen()
+        writer.write(ControlMessage("KEM-HELLO", {
+            "KEM-Alg": KEM_ALG,
+            "KEM-Pub": encode_b64(kem_pub),
+            "Cipher": CIPHER_ALG,
             "Network": self.config.network,
             "Peer-ID": self.config.peer_id,
         }).encode())
         await writer.drain()
-        challenge = await read_control(reader)
-        if challenge.command != "AUTH-CHALLENGE":
-            raise ProtocolError(challenge.get("Reason", "coordinator did not issue an authentication challenge"))
-        nonce = challenge.get("Nonce") or ""
-        writer.write(ControlMessage("AUTH-PROOF", {
-            "Proof": authentication_proof(self.config.secret, self.config.network, self.config.peer_id, nonce),
+        kem_reply = await read_control(reader)
+        if kem_reply.command != "KEM-REPLY":
+            raise ProtocolError(kem_reply.get("Reason", "coordinator rejected KEM-HELLO"))
+        kem_ct = decode_b64(kem_reply.get("KEM-CT") or "")
+        shared_secret = pq_decap(kem_ct, kem_sk)
+        k_c2s, k_s2c = derive_session_keys(shared_secret, self.config.secret, kem_pub, kem_ct)
+        cipher = AesGcmCipher(send_key=k_c2s, recv_key=k_s2c)
+        reader = EncryptedStreamReader(reader, cipher)
+        writer = EncryptedStreamWriter(writer, cipher)
+        self._coordinator_writer = writer
+        writer.write(ControlMessage("AUTH", {
+            "Network": self.config.network,
+            "Peer-ID": self.config.peer_id,
+            "Password": self.config.secret,
         }).encode())
         await writer.drain()
         response = await read_control(reader)
         if response.command != "AUTH-OK":
             raise ProtocolError(response.get("Reason", "authentication failed"))
+        LOG.info("Authenticated to coordinator using %s + %s", KEM_ALG, CIPHER_ALG)
         observed = await read_control(reader)
         if observed.command != "ENDPOINT-INFO":
             raise ProtocolError("coordinator did not report the observed endpoint")
@@ -2066,20 +2088,6 @@ class Server:
                 if message.get("Path") != "Local"
                 else ()
             )
-            last_rst = getattr(self, "_last_rst_endpoints", {}).get(peer_id)
-            if (
-                message.get("Path") != "Local"
-                and last_rst is not None
-                and last_rst[0] == remote.address
-                and last_rst[1] != remote.port
-                and last_rst[2] == family
-                and last_rst[1] not in port_guesses
-            ):
-                port_guesses = (last_rst[1],) + port_guesses
-                LOG.info(
-                    "Prepending last RST port %s for %s (%s) to concurrent retry guesses",
-                    last_rst[1], peer_id, remote.address,
-                )
             if port_guesses:
                 LOG.info(
                     "EDM Port-Guesses for %s: %s (probing concurrently with exact port %s using local_port=%s)",
@@ -2092,7 +2100,7 @@ class Server:
                             DirectConnector().connect(
                                 local, remote, family, prebound_socket=candidate, peer_id=peer_id, attempt=attempt,
                             ),
-                            timeout=4.0,
+                            timeout=12.0,
                         )
                         return remote, (r, w)
                     except Exception:
@@ -2186,10 +2194,18 @@ class Server:
                 reader, writer = await DirectConnector().connect(
                     local, remote, family, prebound_socket=candidate, peer_id=peer_id, attempt=attempt,
                 )
-            my_nonce = secrets.token_hex(32)
+            reader, writer, _kem_peer_id = await pq_handshake_p2p_async(
+                reader,
+                writer,
+                self.config.peer_id,
+                self.config.secret,
+                read_control_fn=read_control,
+                control_msg_cls=ControlMessage,
+                timeout=CONTROL_REPLY_TIMEOUT_SECONDS,
+            )
             writer.write(ControlMessage("AUTH", {
                 "Peer-ID": self.config.peer_id,
-                "Nonce": my_nonce,
+                "Password": self.config.secret,
             }).encode())
             await writer.drain()
             peer_info = await asyncio.wait_for(read_control(reader), timeout=CONTROL_REPLY_TIMEOUT_SECONDS)
@@ -2198,19 +2214,8 @@ class Server:
             remote_peer_id = peer_info.get("Peer-ID") or ""
             if remote_peer_id and remote_peer_id != peer_id:
                 raise ProtocolError(f"direct peer identity mismatch: expected {peer_id}, got {remote_peer_id}")
-            peer_nonce = peer_info.get("Nonce") or ""
-            if not peer_nonce or peer_nonce == my_nonce:
-                raise ProtocolError("invalid direct peer authentication challenge")
-            writer.write(ControlMessage("AUTH-PROOF", {
-                "Proof": authentication_proof(
-                    self.config.secret, self.config.network, self.config.peer_id, peer_nonce,
-                ),
-            }).encode())
-            await writer.drain()
-            peer_auth = await asyncio.wait_for(read_control(reader), timeout=CONTROL_REPLY_TIMEOUT_SECONDS)
-            if peer_auth.command != "AUTH-PROOF" or not proof_matches(
-                self.config.secret, self.config.network, peer_id, my_nonce, peer_auth.get("Proof") or "",
-            ):
+            peer_password = peer_info.get("Password") or ""
+            if not hmac.compare_digest(peer_password.encode("utf-8"), self.config.secret.encode("utf-8")):
                 raise ProtocolError("direct peer authentication failed")
             handed_off = True
             await self._adopt_direct(
