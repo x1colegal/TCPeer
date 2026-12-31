@@ -12,8 +12,6 @@ Once a direct connection is established, original IPv4 and IPv6 packets are tran
 > TCPeer encrypts **both** coordinator control connections and **all** direct P2P/mesh tunnels end-to-end with post-quantum hybrid **`X25519MLKEM768` + `AES-256-GCM`**.
 >
 > Key derivation uses anti-MITM **`HKDF-SHA256(salt=password, ikm=shared_secret, info=transcript_hash)`**, so even an active man-in-the-middle cannot decrypt or forge `AUTH`, control frames, or tunneled packets without knowing the network password.
->
-> Pure-Python (`src/tcppeer/pq_crypto.py`) and pure-Kotlin (`PqCrypto.kt`) implementations require **zero C / zero JNI / zero OpenSSL 3.5** dependencies. Legacy cleartext / HMAC-SHA256 `AUTH-CHALLENGE` / `AUTH-PROOF` modes have been completely removed.
 
 ---
 
