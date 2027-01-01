@@ -1608,10 +1608,10 @@ class TcpPeerVpnService : VpnService() {
                                 val probePort = message.field("Port")?.toIntOrNull()?.takeIf { it in 1..65535 } ?: 0
                                 closeCoordinatorProbeSocket(probeFamily, probePort)
                             }
-                            "PEER-DISCONECTED" -> {
+                            "PEER-DISCONNECTED" -> {
                                 val discPeer = message.field("Peer-ID")?.trim().orEmpty()
                                 if (discPeer.isNotEmpty()) {
-                                    Log.w(TAG, "Received PEER-DISCONECTED peer_id=$discPeer; forcibly disconnecting peer")
+                                    Log.w(TAG, "Received PEER-DISCONNECTED peer_id=$discPeer; forcibly disconnecting peer")
                                     val stale = synchronized(meshAdoptionLock) {
                                         meshSocketKeys.remove(discPeer)
                                         meshEndpoints.remove(discPeer)
@@ -2757,7 +2757,7 @@ class TcpPeerVpnService : VpnService() {
                 "AUTH-ERROR", "DISCONNECT", "ERROR" -> throw ProtocolException(
                     message.field("Reason") ?: "Coordinator rejected $phase",
                 )
-                "PEER-INFO", "PUNCH-GO", "PUNCH-FAILED", "PUNCH-SUCCESS", "CONNECTION-DIED!!", "PEER-DISCONECTED" -> {
+                "PEER-INFO", "PUNCH-GO", "PUNCH-FAILED", "PUNCH-SUCCESS", "CONNECTION-DIED!!", "PEER-DISCONNECTED" -> {
                     // Directory and punch notifications are asynchronous and
                     // may be queued immediately before a retrying REGISTER.
                     // The primary/mesh loops request fresh state after this

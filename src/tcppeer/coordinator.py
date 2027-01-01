@@ -647,7 +647,7 @@ class Coordinator:
                 for (other_net, other_id), other_peer in list(self.peers.items()):
                     if other_net == peer.network and other_id != peer.peer_id and not other_peer.writer.is_closing():
                         try:
-                            await self.send(other_peer.writer, "PEER-DISCONECTED", **{"Peer-ID": peer.peer_id})
+                            await self.send(other_peer.writer, "PEER-DISCONNECTED", **{"Peer-ID": peer.peer_id})
                         except (ConnectionError, OSError):
                             pass
             _close_with_reset(writer)

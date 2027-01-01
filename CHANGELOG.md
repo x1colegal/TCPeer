@@ -2,6 +2,11 @@
 
 All notable changes to TCPeer are documented in this file.
 
+## [1.0-beta.153] - 2027-01-01
+
+### Fixed
+- Renamed `TPCP/2` command `PEER-DISCONECTED` to `PEER-DISCONNECTED` across `coordinator.py`, `server.py`, and `TcpPeerVpnService.kt`.
+
 ## [1.0-beta.152] - 2027-01-01
 
 ### Added

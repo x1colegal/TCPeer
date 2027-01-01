@@ -1320,10 +1320,10 @@ class Server:
                 await self._start_coordinator_probe_sock(message)
             elif message.command == "CLOSE-COORDINATOR-PROBE-SOCK":
                 await self._close_coordinator_probe_sock(message)
-            elif message.command == "PEER-DISCONECTED":
+            elif message.command == "PEER-DISCONNECTED":
                 peer_id = (message.get("Peer-ID") or "").strip()
                 if peer_id:
-                    LOG.warning("Coordinator sent PEER-DISCONECTED for %s; forcibly disconnecting peer", peer_id)
+                    LOG.warning("Coordinator sent PEER-DISCONNECTED for %s; forcibly disconnecting peer", peer_id)
                     stale = self.direct_writers.pop(peer_id, None)
                     self._direct_owner_tokens.pop(peer_id, None)
                     self._direct_owner_keys.pop(peer_id, None)
