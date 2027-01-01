@@ -248,9 +248,13 @@ class Coordinator:
             if candidate not in used and candidate not in picked:
                 picked.add(candidate)
                 pool.append(candidate)
-        while len(pool) < pool_size:
-            candidate = 10000 + secrets.randbelow(65535 - 10000 + 1)
-            if candidate not in picked and candidate != 7444:
+        if len(pool) < pool_size:
+            available = [p for p in range(10000, 65536) if p not in used and p not in picked]
+            while len(pool) < pool_size:
+                if not available:
+                    raise RuntimeError("no free ports available in coordinator port pool (10000..65535)")
+                idx = secrets.randbelow(len(available))
+                candidate = available.pop(idx)
                 picked.add(candidate)
                 pool.append(candidate)
         return pool
