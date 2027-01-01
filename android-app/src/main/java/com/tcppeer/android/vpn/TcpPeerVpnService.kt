@@ -138,6 +138,7 @@ class TcpPeerVpnService : VpnService() {
     @Volatile private var coordClockOffsetMs: Long? = null
     @Volatile private var ipv4ConnectMs: Long? = null
     private val activeDirectPorts = ConcurrentHashMap<DirectFamily, Int>()
+    private val coordinatorDead = AtomicBoolean(false)
     private val coordinatorProbeServers = ConcurrentHashMap<String, java.net.ServerSocket>()
     private val preferredPortOffsets = ConcurrentHashMap<DirectFamily, Int>()
     @Volatile private var activePortPoolV4: List<Int> = emptyList()
@@ -386,6 +387,9 @@ class TcpPeerVpnService : VpnService() {
         disconnectRequested.set(false)
         restartRequested.set(false)
         stopRefreshStarted.set(false)
+        meshPunchActive.clear()
+        meshConnecting.clear()
+        meshReadySentAt.clear()
         TcpPeerRuntime.setServiceActive(true)
         showForeground(ConnectionStatus.CONNECTING)
         TcpPeerRuntime.replace(VpnRuntimeState(
@@ -1325,7 +1329,7 @@ class TcpPeerVpnService : VpnService() {
                                     } catch (e: Throwable) {
                                         byeAckSignals.remove("mapping:${key.first}:${key.second}")?.complete(Unit)
                                         if (e is CancellationException) throw e
-                                        if (disconnectRequested.get() || cleanByeSockets.contains(socket)) {
+                                        if (disconnectRequested.get() || cleanByeSockets.contains(socket) || !isActive || coordinatorSocket?.takeUnless { it.isClosed } == null) {
                                             endpointMappingSockets.remove(key, socket)
                                             return@launch
                                         }
@@ -1340,6 +1344,9 @@ class TcpPeerVpnService : VpnService() {
                                                 bindPort = key.second,
                                                 maxAttempts = 3,
                                             )
+                                            if (!isActive || coordinatorSocket?.takeUnless { it.isClosed } == null) {
+                                                return@launch
+                                            }
                                             if (refreshed != null) {
                                                 if (key.first == DirectFamily.IPV4) {
                                                     if (key.second == config.directPort || endpointIpv4 == null) {
@@ -1514,7 +1521,7 @@ class TcpPeerVpnService : VpnService() {
                                     }
                                     val lostPrimaryDirect = directDead &&
                                         (targetEntry == null || targetEntry.transport == "-" || targetEntry.connectedUsing == "-")
-                                    val coordinatorAlive = coordinatorSocket?.takeUnless { it.isClosed } != null
+                                    val coordinatorAlive = isCoordinatorAlive()
                                     val transitionedToNoDirect = lostPrimaryDirect && coordinatorAlive &&
                                         (TcpPeerRuntime.state.value.status == ConnectionStatus.TCP4_DIRECT ||
                                             TcpPeerRuntime.state.value.status == ConnectionStatus.TCP6_DIRECT)
@@ -1638,21 +1645,26 @@ class TcpPeerVpnService : VpnService() {
                                     }
                                     val nextPort = rotateDirectPort(rotateFamily, activeDirectPorts[rotateFamily] ?: 7444, "connection-died")
                                     prepareDirectListener(nextPort, rotateFamily)
-                                    val coordinatorAlive = coordinatorSocket?.takeUnless { it.isClosed } != null
+                                    val coordinatorAlive = isCoordinatorAlive()
                                     if (coordinatorAlive && !disconnectRequested.get() && !destroyed && activeServiceInstance.get() === this@TcpPeerVpnService) {
                                         closeTunnelOnly()
                                         TcpPeerRuntime.update { state ->
-                                            state.copy(
-                                                status = ConnectionStatus.NO_DIRECT_CONNECTION,
-                                                endpoint = "-",
-                                                overlayIpv4 = "-",
-                                                overlayIpv6 = "-",
-                                                connectedAtMillis = null,
-                                                detail = "The direct connection was lost. Reconnecting.",
-                                                devices = state.devices.map { d ->
-                                                    if (d.peerId == diedPeer) d.copy(connectedUsing = "-", transport = "-") else d
-                                                },
-                                            )
+                                            val updatedDevices = state.devices.map { d ->
+                                                if (d.peerId == diedPeer) d.copy(connectedUsing = "-", transport = "-") else d
+                                            }
+                                            if (state.status == ConnectionStatus.TCP6_DIRECT || state.status == ConnectionStatus.TCP4_DIRECT) {
+                                                state.copy(
+                                                    status = ConnectionStatus.NO_DIRECT_CONNECTION,
+                                                    endpoint = "-",
+                                                    overlayIpv4 = "-",
+                                                    overlayIpv6 = "-",
+                                                    connectedAtMillis = null,
+                                                    detail = "The direct connection was lost. Reconnecting.",
+                                                    devices = updatedDevices,
+                                                )
+                                            } else {
+                                                state.copy(devices = updatedDevices)
+                                            }
                                         }
                                         updateNotification(ConnectionStatus.NO_DIRECT_CONNECTION)
                                         Log.i(TAG, "Sending PUNCH-READY for peer_id=$diedPeer after CONNECTION-DIED!! (keeping coordinator session)")
@@ -1701,29 +1713,37 @@ class TcpPeerVpnService : VpnService() {
                                     "IPv4", "TCP4" -> "TCP4"
                                     else -> punchFamily
                                 }
-                                if (punchPeer == targetPeerId) {
-                                    TcpPeerRuntime.update { state ->
-                                        if (state.status == ConnectionStatus.NO_DIRECT_CONNECTION) {
-                                            state.copy(detail = "Opening a direct $punchTransport connection (:$punchPort).")
-                                        } else {
-                                            state
+                                if (punchPeer != null && meshPunchActive.add(punchPeer)) {
+                                    if (punchPeer == targetPeerId) {
+                                        TcpPeerRuntime.update { state ->
+                                            if (state.status == ConnectionStatus.NO_DIRECT_CONNECTION) {
+                                                state.copy(detail = "Opening a direct $punchTransport connection (:$punchPort).")
+                                            } else {
+                                                state
+                                            }
                                         }
                                     }
-                                }
-                                if (punchPeer != null && meshPunchActive.add(punchPeer)) {
                                     meshReadySentAt.remove(punchPeer)
+                                    val punchFinished = AtomicBoolean(false)
+                                    val releasePunchActive = {
+                                        if (punchFinished.compareAndSet(false, true) && connectionGeneration.get() == generation) {
+                                            meshPunchActive.remove(punchPeer)
+                                        }
+                                    }
                                     launch {
                                         try {
                                             connectMeshPeer(
                                                 message, config, advertisedIpv4, advertisedIpv6,
                                                 addresses.ipv6, peerOutputs, tunPackets,
+                                                onPunchFinished = releasePunchActive,
                                             )
                                         } finally {
-                                            meshPunchActive.remove(punchPeer)
+                                            releasePunchActive()
                                             if (
                                                 punchPeer == targetPeerId &&
                                                 !disconnectRequested.get() &&
                                                 !destroyed &&
+                                                connectionGeneration.get() == generation &&
                                                 activeServiceInstance.get() === this@TcpPeerVpnService
                                             ) {
                                                 val stillDead = synchronized(meshAdoptionLock) {
@@ -1825,6 +1845,7 @@ class TcpPeerVpnService : VpnService() {
                 }
             }
             coordinatorControlJob.invokeOnCompletion { error ->
+                coordinatorDead.set(true)
                 coordinatorListRefreshJob.cancel()
                 underlayIpWatchJob.cancel()
                 byeAckSignals.remove("coordinator")?.complete(Unit)
@@ -1844,8 +1865,10 @@ class TcpPeerVpnService : VpnService() {
                     activePrimaryTunToPeer?.cancel()
                     closeQuietly(tunStreams.input)
                 } else if (!disconnectRequested.get() && !destroyed) {
+                    closeQuietly(direct)
                     closeQuietly(coordinator)
                     activePrimaryTunToPeer?.cancel()
+                    closeQuietly(tunStreams.input)
                 }
             }
 
@@ -1863,12 +1886,82 @@ class TcpPeerVpnService : VpnService() {
                     peerOutputs,
                     tunPackets,
                 )
+                while (
+                    isCoordinatorAlive() &&
+                    !disconnectRequested.get() &&
+                    !destroyed &&
+                    connectionGeneration.get() == generation
+                ) {
+                    val activeDirect = synchronized(meshAdoptionLock) {
+                        meshSockets[targetPeerId]?.takeUnless { it.isClosed }
+                    }
+                    val activeOut = peerOutputs[targetPeerId]
+                    if (activeDirect == null || activeOut == null) {
+                        delay(200)
+                        continue
+                    }
+                    val recoveredFamily = if (activeDirect.localAddress is Inet6Address) DirectFamily.IPV6 else DirectFamily.IPV4
+                    val recoveredEndpoint = formatSocketEndpoint(activeDirect)
+                    val recoveredDescriptor = establishTunnel(config, addresses)
+                    if (recoveredDescriptor == null) {
+                        Log.w(TAG, "Android refused to re-establish VPN tunnel on recovered primary socket")
+                        delay(500)
+                        continue
+                    }
+                    val recoveredStreams = publishTunnel(generation, recoveredDescriptor)
+                    tunPackets.output = recoveredStreams.output
+                    updateConnectedUsing(targetPeerId, recoveredEndpoint, familyLabel(recoveredFamily))
+                    Log.i(TAG, "Re-established VPN tunnel on recovered primary socket $recoveredEndpoint (coordinator kept alive)")
+                    val buffer = ByteArray(65_535)
+                    val tunPoll = StructPollfd().apply {
+                        fd = recoveredStreams.input.fd
+                        events = OsConstants.POLLIN.toShort()
+                    }
+                    try {
+                        while (
+                            isCoordinatorAlive() &&
+                            !disconnectRequested.get() &&
+                            !destroyed &&
+                            connectionGeneration.get() == generation &&
+                            !activeDirect.isClosed &&
+                            meshSockets[targetPeerId] === activeDirect
+                        ) {
+                            val ready = Os.poll(arrayOf(tunPoll), 200)
+                            if (ready <= 0) continue
+                            if ((tunPoll.revents.toInt() and (OsConstants.POLLERR or OsConstants.POLLHUP or OsConstants.POLLNVAL)) != 0) break
+                            val count = Os.read(recoveredStreams.input.fd, buffer, 0, buffer.size)
+                            if (count <= 0) continue
+                            synchronized(activeOut) {
+                                TcpPeerProtocol.writeData(activeOut, buffer, 0, count)
+                                activeOut.flush()
+                            }
+                        }
+                    } catch (error: Exception) {
+                        if (error is CancellationException) throw error
+                        Log.w(TAG, "Recovered primary TUN->peer pump ended; waiting for next re-punch", error)
+                    } finally {
+                        closeQuietly(recoveredStreams.input)
+                        closeTunnelOnly()
+                    }
+                }
             } finally {
+                coordinatorDead.set(true)
                 closeDirectListeners()
                 if (!disconnectRequested.get()) {
-                    meshSockets.values.forEach(::closeQuietly)
+                    val toClose = synchronized(meshAdoptionLock) {
+                        meshSockets.values.toList().also {
+                            meshSockets.clear()
+                            meshSocketKeys.clear()
+                            meshEndpoints.clear()
+                            meshCommitted.clear()
+                        }
+                    }
+                    toClose.forEach(::closeQuietly)
                     coordinatorControlJob.cancel()
+                    closeQuietly(coordinator)
                 }
+                endpointMappingKeepaliveJob.cancel()
+                closeEndpointMappingSockets()
                 passiveIpv4AcceptJob.cancel()
                 passiveIpv6AcceptJob.cancel()
                 tunPackets.close()
@@ -1887,6 +1980,7 @@ class TcpPeerVpnService : VpnService() {
         overlayIpv6: Inet6Address,
         peerOutputs: ConcurrentHashMap<String, java.io.OutputStream>,
         tunPackets: TunPacketSink,
+        onPunchFinished: () -> Unit = {},
     ) {
         val peerId = punch.field("Peer-ID") ?: return
         if (peerId == config.peerId || meshSockets.containsKey(peerId)) {
@@ -2001,6 +2095,7 @@ class TcpPeerVpnService : VpnService() {
             // quiet mesh connection to be closed and punched again forever.
             socket.soTimeout = 0
             if (!adoptMeshSocket(peerId, socket, output, peerOutputs, initiated = true)) return
+            onPunchFinished()
             val establishedAtMs = android.os.SystemClock.elapsedRealtime()
             val lastRx = AtomicLong(System.nanoTime())
             val lastPong = AtomicLong(System.nanoTime())
@@ -2246,6 +2341,15 @@ class TcpPeerVpnService : VpnService() {
         synchronized(meshAdoptionLock) {
             val current = meshSockets[peerId]
             val currentKey = meshSocketKeys[peerId]
+            if (disconnectRequested.get() || destroyed || coordinatorDead.get()) {
+                Log.i(
+                    TAG,
+                    "Mesh socket rejected peer_id=$peerId family=${socketFamily(socket)} " +
+                        "socket=${socketToken(socket)} reason=session-closing",
+                )
+                closeQuietly(socket)
+                return false
+            }
             if (
                 current != null && currentKey != null &&
                 (peerId in meshCommitted || key >= currentKey)
@@ -2305,7 +2409,7 @@ class TcpPeerVpnService : VpnService() {
     }
 
     private fun updateConnectedUsing(peerId: String, endpoint: String, transport: String?) {
-        val coordinatorAlive = coordinatorSocket?.takeUnless { it.isClosed } != null
+        val coordinatorAlive = isCoordinatorAlive()
         val primaryDead = endpoint == "-" &&
             peerId == activeVpnConfig?.targetPeerId &&
             !disconnectRequested.get() &&
@@ -2359,10 +2463,11 @@ class TcpPeerVpnService : VpnService() {
             !transport.isNullOrBlank() &&
             transport != "-" &&
             tunnel == null &&
+            !isCoordinatorAlive() &&
             !disconnectRequested.get() &&
             !destroyed
         ) {
-            Log.w(TAG, "Primary socket recovered for $peerId while tunnel is closed; forcing clean reconnect to re-establish VPN")
+            Log.w(TAG, "Primary socket recovered for $peerId while tunnel and coordinator are closed; forcing clean reconnect")
             closeQuietly(coordinatorSocket)
             activePrimaryTunToPeer?.cancel()
         }
@@ -2602,7 +2707,7 @@ class TcpPeerVpnService : VpnService() {
                 "AUTH-ERROR", "DISCONNECT", "ERROR" -> throw ProtocolException(
                     message.field("Reason") ?: "Coordinator rejected $phase",
                 )
-                "PEER-INFO", "PUNCH-GO" -> {
+                "PEER-INFO", "PUNCH-GO", "PUNCH-FAILED", "PUNCH-SUCCESS", "CONNECTION-DIED!!" -> {
                     // Directory and punch notifications are asynchronous and
                     // may be queued immediately before a retrying REGISTER.
                     // The primary/mesh loops request fresh state after this
@@ -2691,12 +2796,20 @@ class TcpPeerVpnService : VpnService() {
         TcpPeerRuntime.update { it.copy(status = ConnectionStatus.CONNECTING, detail = detail) }
     }
 
+    private fun isCoordinatorAlive(): Boolean =
+        !coordinatorDead.get() && coordinatorSocket?.takeUnless { it.isClosed } != null
+
     private fun writeCoordinatorControl(
         output: java.io.OutputStream,
         message: ControlMessage,
     ) {
-        synchronized(output) {
-            TcpPeerProtocol.writeControl(output, message)
+        try {
+            synchronized(output) {
+                TcpPeerProtocol.writeControl(output, message)
+            }
+        } catch (error: Exception) {
+            coordinatorDead.set(true)
+            throw error
         }
     }
 
@@ -3359,7 +3472,15 @@ class TcpPeerVpnService : VpnService() {
 
     private fun prepareDirectListener(localPort: Int, family: DirectFamily) {
         synchronized(directListeners) {
-            if (directListeners[family]?.isClosed == false) return
+            val existing = directListeners[family]
+            if (existing != null && !existing.isClosed) {
+                val existingPort = (existing.localSocketAddress as? InetSocketAddress)?.port
+                if (existingPort == localPort) return
+                Log.i(TAG, "Rebinding ${familyLabel(family)} direct listener from :$existingPort to :$localPort")
+                runCatching { existing.close() }
+                directListeners.remove(family, existing)
+            }
+            closeCoordinatorProbeSocket(family.name, localPort)
             val listener = OsTcpServerSocket(
                 if (family == DirectFamily.IPV6) OsConstants.AF_INET6 else OsConstants.AF_INET,
             )
@@ -4066,7 +4187,7 @@ class TcpPeerVpnService : VpnService() {
                 !destroyed &&
                 activeServiceInstance.get() === this@TcpPeerVpnService &&
                 !tunToPeer.isCompleted &&
-                coordinatorSocket?.takeUnless { it.isClosed } != null
+                isCoordinatorAlive()
             if (!wasCleanBye && !disconnectRequested.get()) {
                 val rstAddr = directSocket.inetAddress?.hostAddress?.substringBefore('%').orEmpty()
                 val rstPort = directSocket.port
@@ -4076,24 +4197,11 @@ class TcpPeerVpnService : VpnService() {
                 val dropReason = if (elapsedMs < 15_000L) "primary-early-close" else "primary-reset-or-drop"
                 rotateDirectPort(primaryFamily, activeDirectPorts[primaryFamily] ?: 7444, dropReason)
                 if (stillOwner && keepSessionAlive) {
-                    closeTunnelOnly()
-                    TcpPeerRuntime.update { state ->
-                        state.copy(
-                            status = ConnectionStatus.NO_DIRECT_CONNECTION,
-                            endpoint = "-",
-                            overlayIpv4 = "-",
-                            overlayIpv6 = "-",
-                            connectedAtMillis = null,
-                            detail = "The direct connection was lost. Reconnecting.",
-                            devices = state.devices.map { d ->
-                                if (d.peerId == primaryPeerId) d.copy(connectedUsing = "-", transport = "-") else d
-                            },
-                        )
+                    val replacementAlive = synchronized(meshAdoptionLock) {
+                        meshSockets[primaryPeerId]?.takeUnless { it.isClosed } != null
                     }
-                    updateNotification(ConnectionStatus.NO_DIRECT_CONNECTION)
                     notifyCoordinatorConnectionDied(primaryPeerId, dropReason)
-                    Log.w(TAG, "Primary direct connection lost ($dropReason); closed VPN tunnel, keeping coordinator session")
-                    val punchReadySent = activeCoordinatorOutput?.takeIf { coordinatorSocket?.takeUnless { s -> s.isClosed } != null }?.let { output ->
+                    val punchReadySent = activeCoordinatorOutput?.takeIf { isCoordinatorAlive() }?.let { output ->
                         runCatching {
                             writeCoordinatorControl(
                                 output,
@@ -4103,8 +4211,31 @@ class TcpPeerVpnService : VpnService() {
                     } ?: false
                     if (!punchReadySent) {
                         Log.w(TAG, "Failed to send PUNCH-READY after primary direct drop; reconnecting coordinator")
+                        coordinatorDead.set(true)
                         closeQuietly(coordinatorSocket)
                         tunToPeer.cancel()
+                    } else if (!replacementAlive) {
+                        Log.w(TAG, "Primary direct connection lost ($dropReason); closed VPN tunnel, keeping coordinator session")
+                        closeTunnelOnly()
+                        TcpPeerRuntime.update { state ->
+                            val updatedDevices = state.devices.map { d ->
+                                if (d.peerId == primaryPeerId) d.copy(connectedUsing = "-", transport = "-") else d
+                            }
+                            if (state.status == ConnectionStatus.TCP6_DIRECT || state.status == ConnectionStatus.TCP4_DIRECT) {
+                                state.copy(
+                                    status = ConnectionStatus.NO_DIRECT_CONNECTION,
+                                    endpoint = "-",
+                                    overlayIpv4 = "-",
+                                    overlayIpv6 = "-",
+                                    connectedAtMillis = null,
+                                    detail = "The direct connection was lost. Reconnecting.",
+                                    devices = updatedDevices,
+                                )
+                            } else {
+                                state.copy(devices = updatedDevices)
+                            }
+                        }
+                        updateNotification(ConnectionStatus.NO_DIRECT_CONNECTION)
                     }
                 }
             }
@@ -4557,6 +4688,7 @@ class TcpPeerVpnService : VpnService() {
             closeQuietly(socket)
             throw CancellationException("Coordinator socket belongs to a cancelled connection")
         }
+        coordinatorDead.set(false)
         coordinatorSocket = socket
         return socket
     }
@@ -4657,6 +4789,7 @@ class TcpPeerVpnService : VpnService() {
         closeEndpointMappingSockets()
         closeDirectListeners()
         closeQuietly(coordinatorSocket)
+        coordinatorDead.set(true)
         coordinatorSocket = null
         activeCoordinatorOutput = null
         byeAckSignals.clear()

@@ -755,10 +755,12 @@ internal class EncryptedOutputStream(
     private val raw: OutputStream,
     private val cipher: AesGcmCipher,
 ) : OutputStream() {
+    @Synchronized
     override fun write(b: Int) {
         raw.write(cipher.encryptFrame(byteArrayOf(b.toByte()), 0, 1))
     }
 
+    @Synchronized
     override fun write(b: ByteArray, off: Int, len: Int) {
         if (len <= 0) return
         val chunkMax = 65_500
@@ -771,6 +773,7 @@ internal class EncryptedOutputStream(
         }
     }
 
+    @Synchronized
     override fun flush() = raw.flush()
     override fun close() = raw.close()
 }

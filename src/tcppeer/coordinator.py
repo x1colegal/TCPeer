@@ -519,8 +519,11 @@ class Coordinator:
                 },
             )
             cipher = AesGcmCipher(send_key=k_s2c, recv_key=k_c2s)
+            raw_writer = writer
             reader = EncryptedStreamReader(reader, cipher)
             writer = EncryptedStreamWriter(writer, cipher)
+            self._client_writers.discard(raw_writer)
+            self._client_writers.add(writer)
             enc_auth = await read_control(reader, self.config.max_message_size)
             if enc_auth.command != "AUTH":
                 await self.send(writer, "AUTH-ERROR", Reason="AUTH expected inside encrypted channel")
@@ -621,6 +624,19 @@ class Coordinator:
                 if failures_map is not None:
                     for pair in [k for k in failures_map if k[0] == peer.network and peer.peer_id in (k[1], k[2])]:
                         failures_map.pop(pair, None)
+                last_family_map = getattr(self, "_last_pair_family", None)
+                if last_family_map is not None:
+                    for pair in [k for k in last_family_map if k[0] == peer.network and peer.peer_id in (k[1], k[2])]:
+                        last_family_map.pop(pair, None)
+                for pair in [k for k in self._deferred_punch_tasks if k[0] == peer.network and peer.peer_id in (k[1], k[2])]:
+                    deferred_task = self._deferred_punch_tasks.pop(pair, None)
+                    if deferred_task is not None:
+                        deferred_task.cancel()
+                for (other_net, _other_id), other_peer in list(self.peers.items()):
+                    if other_net == peer.network:
+                        other_peer.ready_for.discard(peer.peer_id)
+                        if other_peer.last_punch_peer == peer.peer_id:
+                            other_peer.last_punch_peer = None
                 self._wake_deferred_punches(peer.network, peer.peer_id)
                 known = self.known_peers.get((peer.network, peer.peer_id))
                 if known is not None:
@@ -1045,7 +1061,12 @@ class Coordinator:
                         "Punch failed between %s and %s (%s); released busy lease (backoff=%.1fs)",
                         peer.peer_id, target_id, reason or "no reason", backoff_s,
                     )
-                    if target is not None and not target.writer.is_closing():
+                    if (
+                        target is not None
+                        and not target.writer.is_closing()
+                        and (target.declared_ipv4 or target.declared_ipv6)
+                        and target.last_punch_peer == peer.peer_id
+                    ):
                         forward_fields = {"Peer-ID": peer.peer_id}
                         if reason:
                             forward_fields["Reason"] = reason

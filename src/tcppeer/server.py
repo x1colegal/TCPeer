@@ -1733,6 +1733,21 @@ class Server:
                         "%s endpoint discovery attempt %s failed: %s",
                         family_name, attempt, exc,
                     )
+                    if (
+                        isinstance(exc, OSError)
+                        and exc.errno in (errno.ECONNREFUSED, errno.ECONNRESET)
+                        and self._coordinator_writer is not None
+                        and not self._coordinator_writer.is_closing()
+                    ):
+                        now = time.monotonic()
+                        if now - getattr(self, "_last_coord_fast_probe_at", 0.0) >= 2.0:
+                            self._last_coord_fast_probe_at = now
+                            try:
+                                self._coordinator_writer.write(ControlMessage("PING").encode())
+                                await self._coordinator_writer.drain()
+                            except (ConnectionError, OSError):
+                                LOG.warning("Coordinator control write failed after mapping %s error; closing control socket", exc.errno)
+                                _close_with_reset(self._coordinator_writer)
                 finally:
                     if writer is not None and not retained:
                         _close_with_reset(writer)
@@ -1954,6 +1969,14 @@ class Server:
                 address = self._registered_ipv4 or ""
                 port = self._registered_port_ipv4 or 0
             new_port = self._direct_port_for(family)
+            pool = self._ipv6_port_pool if family == socket.AF_INET6 else self._ipv4_port_pool
+            matched_public = next((pp for lp, pp in pool if lp == new_port), 0)
+            if matched_public:
+                port = matched_public
+                if family == socket.AF_INET6:
+                    self._registered_port_ipv6 = matched_public
+                else:
+                    self._registered_port_ipv4 = matched_public
             pool_listeners = getattr(self, "_pool_listeners", None)
             if pool_listeners is None:
                 pool_listeners = {}

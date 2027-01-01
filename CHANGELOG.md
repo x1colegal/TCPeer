@@ -2,6 +2,27 @@
 
 All notable changes to TCPeer are documented in this file.
 
+## [1.0-beta.151] - 2027-01-01
+
+### Fixed
+- Cancel `endpointMappingKeepaliveJob` and call `closeEndpointMappingSockets()` and `closeQuietly(coordinator)` in `runConnection()`'s `finally` block (`TcpPeerVpnService.kt`). Previously `endpointMappingKeepaliveJob` was never cancelled and `coordinatorControlJob`'s blocking `readControl()` stayed open until the next message arrived (causing `launch { connectMeshPeer(...) }` on a cancelled job to be silently discarded and keeping the peer stuck until toggling VPN off/on).
+- Defer stale asynchronous `"PUNCH-FAILED"`, `"PUNCH-SUCCESS"`, and `"CONNECTION-DIED!!"` messages inside `readExpectedControl()` (`TcpPeerVpnService.kt`) so they no longer abort `REGISTER` / `ENDPOINT-INFO` with `ProtocolException`.
+- Guard `PUNCH-FAILED` forwarding in `coordinator.py` so stale failures are never sent to a peer that has not completed `REGISTER` (`declared_ipv4`/`declared_ipv6`) or whose `last_punch_peer` does not match the sender.
+- On peer disconnect in `coordinator.py`, cancel any deferred punch tasks, clear `_last_pair_family`, remove the disconnected peer from every other peer's `ready_for`, and clear `last_punch_peer` pointing to the disconnected peer so peers never keep trying stale ports after a peer goes offline.
+- Skip `queryPublicEndpoint()` refreshes inside `endpointMappingKeepaliveJob` (`TcpPeerVpnService.kt`) whenever the job is cancelled or `coordinatorSocket` is already closed, preventing 16 concurrent EIM/EDM probe storms from hanging `runConnection()` after a coordinator restart.
+- Track coordinator liveness with `coordinatorDead` (`TcpPeerVpnService.kt`), set on any write failure or control-loop exit, and verify `PUNCH-READY` succeeds before showing `"The direct connection was lost. Reconnecting."` so coordinator restarts enter the coordinator-reconnect flow instead of the direct-loss flow.
+- Reject late `adoptMeshSocket()` calls when `coordinatorDead`, `disconnectRequested`, or `destroyed` is set, and mark `coordinatorDead` before clearing/closing `meshSockets` under `meshAdoptionLock` in `runConnection()`'s `finally` (`TcpPeerVpnService.kt`). Prevents an in-flight P2P mesh socket from adopting after coordinator teardown and pinning `runConnection()` open forever with zero coordinator/server sockets.
+- Keep the coordinator session alive across primary direct-socket drops (`early-close` / `reset-or-drop`) with an in-place re-punch and VPN tunnel re-establishment loop in `runConnection()` (`TcpPeerVpnService.kt`), only tearing down the coordinator when `coordinatorDead` is actually `true`.
+- Also close `direct` and `tunStreams.input` on clean EOF in `coordinatorControlJob.invokeOnCompletion` (`TcpPeerVpnService.kt`) so peers immediately reconnect when the coordinator restarts cleanly instead of staying in `exchangePackets()` with the old direct socket.
+- Replace the raw `StreamWriter` with the `EncryptedStreamWriter` in `self._client_writers` after the `X25519MLKEM768` handshake (`src/tcppeer/coordinator.py`) so graceful shutdown `BYE!` messages are encrypted with `AES-256-GCM` instead of sending plaintext `TPCP` (which caused `Invalid encrypted frame length: 1414546256` on Android and 15s restart hangs).
+- Probe `PING` on `self._coordinator_writer` immediately when an endpoint discovery socket fails with `ECONNREFUSED`/`ECONNRESET` (`src/tcppeer/server.py`), closing the dead coordinator control socket on write error instead of waiting for the 45s keepalive timeout.
+- Fix `meshPunchActive` staying locked for the entire lifetime of `connectMeshPeer()` (`TcpPeerVpnService.kt`): release `meshPunchActive` immediately after `adoptMeshSocket()` (before entering the `while (true) { readData(...) }` data-plane loop), clear `meshPunchActive`, `meshConnecting`, and `meshReadySentAt` at the start of `connect()`, and guard the `PUNCH-GO` retry `finally` block with `connectionGeneration.get() == generation` so superseded generations cannot ignore future `PUNCH-GO` messages.
+- Close any open coordinator probe listener for the matching family/port in `prepareDirectListener()` (`TcpPeerVpnService.kt`) before binding the passive direct listener, fixing `EADDRINUSE` on `IPV4` passive listener startup.
+- Rebind the passive direct listener in `prepareDirectListener()` (`TcpPeerVpnService.kt`) when the requested `localPort` differs from the currently bound listener port, so port rotations after `CONNECTION-DIED!!` actually listen on the new port instead of silently staying on the old one.
+- Prevent `PUNCH-GO` from overwriting `detail` with `"Opening a direct..."` when `meshPunchActive.add(punchPeer)` ignores the message, and guard `CONNECTION-DIED!!` / `establishTunnel()` `finally` so active retry progress and live replacement sockets are not overwritten back to `"The direct connection was lost. Reconnecting."`.
+- Synchronize `EncryptedOutputStream.write()` and `flush()` (`PqCrypto.kt`) so concurrent data-plane writers cannot reorder `AES-256-GCM` sequence nonces on the wire and drop the stream.
+- Update `self._registered_port_ipv6` / `self._registered_port_ipv4` from the matching `(local_port, public_port)` pool entry inside `_rotate_direct_port()` (`src/tcppeer/server.py`) so port rotations log and register the actual mapped public port for `new_port`.
+
 ## [1.0-beta.150] - 2027-01-01
 
 ### Added
