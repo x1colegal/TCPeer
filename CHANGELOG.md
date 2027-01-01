@@ -2,6 +2,11 @@
 
 All notable changes to TCPeer are documented in this file.
 
+## [1.0-beta.161] - 2027-01-01
+
+### Fixed
+- Guard `TcpPeerProtocol.writeTppControl()` in `pingRequests` (`TcpPeerVpnService.kt`) with `runCatching` so a transient socket write failure no longer kills continuous TPP ping for all peers, cancel `pingRequests` cleanly in `exchangePackets()`'s `finally` block so re-punch never leaks a stale ping coroutine, and delay 3s before recording a timeout when a peer temporarily has no direct socket.
+
 ## [1.0-beta.160] - 2027-01-01
 
 ### Fixed

@@ -4204,18 +4204,30 @@ class TcpPeerVpnService : VpnService() {
             TcpPeerRuntime.pingTarget.collectLatest { request ->
                 pendingTppPings.clear()
                 if (request == null) return@collectLatest
-                while (true) {
+                while (isActive) {
                     val output = peerOutputs[request.peerId]
                     if (output == null) {
-                        TcpPeerRuntime.recordPing(request.peerId, null)
-                        delay(1_000)
+                        delay(3_000)
+                        if (peerOutputs[request.peerId] == null) {
+                            TcpPeerRuntime.recordPing(request.peerId, null)
+                        }
                         continue
                     }
                     val identifier = nextTppPingId.incrementAndGet()
                     val sentAt = System.nanoTime()
                     pendingTppPings[identifier] = request.peerId to sentAt
-                    synchronized(output) {
-                        TcpPeerProtocol.writeTppControl(output, "TPP-PING", identifier, sentAt)
+                    val sent = runCatching {
+                        synchronized(output) {
+                            TcpPeerProtocol.writeTppControl(output, "TPP-PING", identifier, sentAt)
+                        }
+                    }.onFailure { error ->
+                        Log.w(TAG, "TPP-PING send failed peer_id=${request.peerId}: ${error.message}")
+                    }.isSuccess
+                    if (!sent) {
+                        pendingTppPings.remove(identifier)
+                        TcpPeerRuntime.recordPing(request.peerId, null)
+                        delay(1_000)
+                        continue
                     }
                     launch {
                         delay(3_000)
@@ -4367,6 +4379,7 @@ class TcpPeerVpnService : VpnService() {
             }
         } finally {
             byeAckSignals.remove(primaryPeerId)?.complete(Unit)
+            pingRequests.cancel()
             dataPlaneLiveness.cancel()
             dataPlaneKeepalive.cancel()
             outputFlusher.cancel()
