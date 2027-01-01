@@ -119,6 +119,74 @@ def _close_with_reset(writer: asyncio.StreamWriter | None) -> None:
         pass
 
 
+_NETLINK_SOCK_DIAG = 4
+_SOCK_DIAG_BY_FAMILY = 20
+_SOCK_DESTROY = 21
+_NLM_F_REQUEST = 0x01
+_NLM_F_ACK = 0x04
+_NLM_F_DUMP = 0x300
+_NLMSG_DONE = 3
+_NLMSG_ERROR = 2
+_TCP_SYN_RECV = 3
+_SYN_RECV_MAX_AGE_SECONDS = 10.0
+
+
+def _list_syn_recv_socks(port: int) -> list[tuple[int, str, int, str, int, bytes]]:
+    if not hasattr(socket, "AF_NETLINK"):
+        return []
+    results: list[tuple[int, str, int, str, int, bytes]] = []
+    for fam in (socket.AF_INET, socket.AF_INET6):
+        try:
+            sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, _NETLINK_SOCK_DIAG)
+        except OSError:
+            continue
+        sock.settimeout(1.0)
+        try:
+            req = struct.pack("=BBBBI", fam, socket.IPPROTO_TCP, 0, 0, 1 << _TCP_SYN_RECV) + b"\x00" * 48
+            nlmsg = struct.pack("=IHHII", 16 + len(req), _SOCK_DIAG_BY_FAMILY, _NLM_F_REQUEST | _NLM_F_DUMP, 1, 0) + req
+            sock.send(nlmsg)
+            while True:
+                data = sock.recv(65536)
+                off = 0
+                done = False
+                while off + 16 <= len(data):
+                    nlmsg_len, nlmsg_type, _flags, _seq, _pid = struct.unpack_from("=IHHII", data, off)
+                    if nlmsg_type in (_NLMSG_DONE, _NLMSG_ERROR):
+                        done = True
+                        break
+                    if nlmsg_type == _SOCK_DIAG_BY_FAMILY and off + 16 + 72 <= len(data):
+                        msg = data[off + 16 : off + nlmsg_len]
+                        sport, dport = struct.unpack_from("!HH", msg, 4)
+                        if sport == port:
+                            addr_len = 4 if fam == socket.AF_INET else 16
+                            saddr = socket.inet_ntop(fam, msg[8 : 8 + addr_len])
+                            daddr = socket.inet_ntop(fam, msg[24 : 24 + addr_len])
+                            results.append((fam, saddr, sport, daddr, dport, bytes(msg[4:52])))
+                    off += (nlmsg_len + 3) & ~3
+                if done:
+                    break
+        except OSError:
+            pass
+        finally:
+            sock.close()
+    return results
+
+
+def _destroy_syn_recv_sock(fam: int, sock_id_bytes: bytes) -> int:
+    sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, _NETLINK_SOCK_DIAG)
+    sock.settimeout(1.0)
+    try:
+        req = struct.pack("=BBBBI", fam, socket.IPPROTO_TCP, 0, 0, 1 << _TCP_SYN_RECV) + sock_id_bytes
+        nlmsg = struct.pack("=IHHII", 16 + len(req), _SOCK_DESTROY, _NLM_F_REQUEST | _NLM_F_ACK, 2, 0) + req
+        sock.send(nlmsg)
+        data = sock.recv(4096)
+        if len(data) >= 20:
+            return int(struct.unpack_from("=i", data, 16)[0])
+        return -1
+    finally:
+        sock.close()
+
+
 class Coordinator:
     """Authenticate and synchronize peers without accepting VPN DATA."""
 
@@ -152,7 +220,40 @@ class Coordinator:
         self._bye_ack_events: dict[asyncio.StreamWriter, asyncio.Event] = {}
         self._probe_port_v4: int = 0
         self._probe_port_v6: int = 0
+        self._allocated_port_pools: dict[tuple[str, str], list[int]] = {}
         self._stopping = False
+
+    def _allocate_port_pool(
+        self,
+        network: str,
+        peer_id: str,
+        pool_size: int = 8,
+        exclude: set[int] | None = None,
+    ) -> list[int]:
+        pools = getattr(self, "_allocated_port_pools", None)
+        if pools is None:
+            pools = {}
+            self._allocated_port_pools = pools
+        used: set[int] = set(exclude or ())
+        used.add(7444)
+        for k, existing in pools.items():
+            if k != (network, peer_id):
+                used.update(existing)
+        pool: list[int] = []
+        picked: set[int] = set()
+        for _ in range(512):
+            if len(pool) >= pool_size:
+                break
+            candidate = 10000 + secrets.randbelow(65535 - 10000 + 1)
+            if candidate not in used and candidate not in picked:
+                picked.add(candidate)
+                pool.append(candidate)
+        while len(pool) < pool_size:
+            candidate = 10000 + secrets.randbelow(65535 - 10000 + 1)
+            if candidate not in picked and candidate != 7444:
+                picked.add(candidate)
+                pool.append(candidate)
+        return pool
 
     async def _handle_probe_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         peer = writer.get_extra_info("peername")
@@ -233,6 +334,7 @@ class Coordinator:
         with contextlib.suppress(NotImplementedError):
             loop.add_signal_handler(signal.SIGTERM, _on_sigterm)
         server_tasks = [asyncio.create_task(server.serve_forever()) for server in self.servers]
+        reaper_task = asyncio.create_task(self._syn_recv_reaper_loop())
         stop_task = asyncio.create_task(stop_event.wait())
         try:
             done, pending = await asyncio.wait(
@@ -245,6 +347,9 @@ class Coordinator:
                 for task in done:
                     task.result()
         finally:
+            reaper_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await reaper_task
             with contextlib.suppress(NotImplementedError):
                 loop.remove_signal_handler(signal.SIGTERM)
             if not stop_task.done():
@@ -255,6 +360,39 @@ class Coordinator:
                     task.cancel()
             await asyncio.gather(*server_tasks, return_exceptions=True)
             await self.close()
+
+    async def _syn_recv_reaper_loop(self) -> None:
+        seen: dict[tuple[int, bytes], float] = {}
+        while True:
+            await asyncio.sleep(5.0)
+            try:
+                now = time.monotonic()
+                active_keys: set[tuple[int, bytes]] = set()
+                for fam, saddr, sport, daddr, dport, sock_id in _list_syn_recv_socks(self.config.port):
+                    key = (fam, sock_id)
+                    active_keys.add(key)
+                    first_seen = seen.setdefault(key, now)
+                    if now - first_seen >= _SYN_RECV_MAX_AGE_SECONDS:
+                        try:
+                            err = _destroy_syn_recv_sock(fam, sock_id)
+                            if err == 0:
+                                LOG.warning(
+                                    "Destroyed stale SYN-RECV socket %s:%d <- %s:%d (age=%.1fs)",
+                                    saddr, sport, daddr, dport, now - first_seen,
+                                )
+                            else:
+                                LOG.debug(
+                                    "SOCK_DESTROY failed for %s:%d <- %s:%d (err=%d)",
+                                    saddr, sport, daddr, dport, err,
+                                )
+                        except OSError as exc:
+                            LOG.debug("SOCK_DESTROY error for %s:%d <- %s:%d: %s", saddr, sport, daddr, dport, exc)
+                        seen.pop(key, None)
+                for key in list(seen):
+                    if key not in active_keys:
+                        seen.pop(key, None)
+            except Exception as exc:
+                LOG.debug("SYN-RECV reaper sweep failed: %s", exc)
 
     async def _graceful_bye_all(self, timeout: float = 15.0) -> None:
         self._stopping = True
@@ -422,11 +560,29 @@ class Coordinator:
                 f"{KEM_ALG}+{CIPHER_ALG}",
             )
             await self.send(writer, "AUTH-OK", **{"Peer-ID": peer_id})
-            ep_fields = {"Address": observed_address, "Port": str(observed_port)}
+            pool_v4 = self._allocate_port_pool(network, peer_id)
+            pool_v6 = self._allocate_port_pool(network, peer_id, exclude=set(pool_v4))
+            pools = getattr(self, "_allocated_port_pools", None)
+            if pools is None:
+                pools = {}
+                self._allocated_port_pools = pools
+            pools[(network, peer_id)] = [*pool_v4, *pool_v6]
+            ep_fields = {
+                "Address": observed_address,
+                "Port": str(observed_port),
+                "Port-Pool-IPv4": ",".join(str(p) for p in pool_v4),
+                "Port-Pool-IPv6": ",".join(str(p) for p in pool_v6),
+            }
             if self._probe_port_v4:
                 ep_fields["Probe-Port-IPv4"] = str(self._probe_port_v4)
             if self._probe_port_v6:
                 ep_fields["Probe-Port-IPv6"] = str(self._probe_port_v6)
+            LOG.info(
+                "Assigned Port-Pool for %s: IPv4=[%s] IPv6=[%s]",
+                peer_id,
+                ep_fields["Port-Pool-IPv4"],
+                ep_fields["Port-Pool-IPv6"],
+            )
             await self.send(writer, "ENDPOINT-INFO", **ep_fields)
             last_pong = time.monotonic()
 
@@ -452,6 +608,8 @@ class Coordinator:
             self._bye_ack_events.pop(writer, None)
             if peer is not None and self.peers.get((peer.network, peer.peer_id)) is peer:
                 del self.peers[(peer.network, peer.peer_id)]
+                if hasattr(self, "_allocated_port_pools"):
+                    self._allocated_port_pools.pop((peer.network, peer.peer_id), None)
                 self._punch_busy_until.pop((peer.network, peer.peer_id), None)
                 for pair in [k for k in self._pair_candidate_cursor if k[0] == peer.network and peer.peer_id in (k[1], k[2])]:
                     self._pair_candidate_cursor.pop(pair, None)
@@ -1446,13 +1604,15 @@ class Coordinator:
         raw_left_pool = left.ipv6_port_pool if family == "IPv6" else left.ipv4_port_pool
         raw_right_pool = right.ipv6_port_pool if family == "IPv6" else right.ipv4_port_pool
         if use_local_candidates:
-            left_locals = sorted({lp for lp, _ in raw_left_pool}) if len(raw_left_pool) > 1 else list(range(left_def_local, left_def_local + 8))
-            right_locals = sorted({lp for lp, _ in raw_right_pool}) if len(raw_right_pool) > 1 else list(range(right_def_local, right_def_local + 8))
-            left_pool = [(lp, lp) for lp in left_locals]
-            right_pool = [(lp, lp) for lp in right_locals]
+            left_locals = sorted({lp for lp, _ in raw_left_pool if lp != 7444}) if len(raw_left_pool) > 1 else [p for p in range(left_def_local, left_def_local + 8) if p != 7444]
+            right_locals = sorted({lp for lp, _ in raw_right_pool if lp != 7444}) if len(raw_right_pool) > 1 else [p for p in range(right_def_local, right_def_local + 8) if p != 7444]
+            left_pool = [(lp, lp) for lp in left_locals] or [(left_def_local, left_def_local)]
+            right_pool = [(lp, lp) for lp in right_locals] or [(right_def_local, right_def_local)]
         else:
-            left_pool = raw_left_pool or [(left_def_local, default_left_pub)]
-            right_pool = raw_right_pool or [(right_def_local, default_right_pub)]
+            left_filtered = [(lp, ep) for lp, ep in raw_left_pool if lp != 7444]
+            right_filtered = [(lp, ep) for lp, ep in raw_right_pool if lp != 7444]
+            left_pool = left_filtered or raw_left_pool or [(left_def_local, default_left_pub)]
+            right_pool = right_filtered or raw_right_pool or [(right_def_local, default_right_pub)]
         key = (family, pair)
         left_id = getattr(left, "peer_id", pair[1])
         right_id = getattr(right, "peer_id", pair[2])
@@ -1552,14 +1712,14 @@ class Coordinator:
     @staticmethod
     def _select_probe_port(pool: list[tuple[int, int]], mapped_port: int | None) -> tuple[int, int]:
         for local_port, ext_port in pool:
-            if local_port == 7444 and 1 <= ext_port <= 65535:
-                return (7444, int(ext_port))
+            if local_port != 7444 and 1 <= local_port <= 65535 and 1 <= ext_port <= 65535:
+                return (int(local_port), int(ext_port))
         for local_port, ext_port in pool:
             if 1 <= local_port <= 65535 and 1 <= ext_port <= 65535:
                 return (int(local_port), int(ext_port))
         if mapped_port and 1 <= mapped_port <= 65535:
-            return (7444, int(mapped_port))
-        return (7444, 7444)
+            return (0, int(mapped_port))
+        return (0, 0)
 
     async def _probe_inbound_policy(
         self,

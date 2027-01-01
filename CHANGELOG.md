@@ -2,6 +2,17 @@
 
 All notable changes to TCPeer are documented in this file.
 
+## [1.0-beta.150] - 2027-01-01
+
+### Added
+- Pure-Python `NETLINK_SOCK_DIAG` (`SOCK_DESTROY`) reaper in `coordinator.py` that automatically destroys stale `SYN-RECV` sockets on `:7443` after `10s` (zero `ss` / zero subprocess).
+- Coordinator-assigned separate random non-overlapping `Port-Pool-IPv4` and `Port-Pool-IPv6` sent in `ENDPOINT-INFO` (keeping `:7444` reserved strictly for control and assigning 8 independent random ports in `10000..65535` per family per peer across `coordinator.py`, `server.py`, and `TcpPeerVpnService.kt`; slot 0 is the primary public punch port instead of `:7444`).
+
+### Fixed
+- Update connecting status immediately after coordinator `AUTH-OK` and during `queryPoolPortIndefinitely()` (`TcpPeerVpnService.kt`) so the UI shows `"Discovering mapped IPv6/IPv4 port ($port)."` instead of appearing frozen on `"Authenticating with coordinator (X25519MLKEM768 + AES-256-GCM)."`.
+- Fix permanent `"The direct connection was lost. Reconnecting."` / closed-`tun0` hang (`TcpPeerVpnService.kt`, `TcpPeerRuntime.kt`): use atomic `MutableStateFlow.update` CAS so concurrent transitions cannot overwrite `TCP6_DIRECT` back to `NO_DIRECT_CONNECTION`, clear stale `meshSockets[targetPeerId]` and trigger `PUNCH-READY` on `PEER-LIST` primary loss, and force clean reconnect (`closeQuietly(coordinatorSocket)` + `activePrimaryTunToPeer?.cancel()`) in `updateConnectedUsing()` when a primary socket recovers while `tunnel == null`.
+- Exclude `:7444` from `_select_pool_ports()` and `_select_probe_port()` (`coordinator.py`) so the coordinator never selects `:7444` as a punch or inbound probe port.
+
 ## [1.0-beta.149] - 2026-12-31 — the BIGGEST update to TCPeer
 
 ### Added

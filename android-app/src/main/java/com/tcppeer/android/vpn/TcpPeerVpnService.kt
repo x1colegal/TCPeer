@@ -140,6 +140,8 @@ class TcpPeerVpnService : VpnService() {
     private val activeDirectPorts = ConcurrentHashMap<DirectFamily, Int>()
     private val coordinatorProbeServers = ConcurrentHashMap<String, java.net.ServerSocket>()
     private val preferredPortOffsets = ConcurrentHashMap<DirectFamily, Int>()
+    @Volatile private var activePortPoolV4: List<Int> = emptyList()
+    @Volatile private var activePortPoolV6: List<Int> = emptyList()
     private val ipv4PortPool = java.util.Collections.synchronizedList(mutableListOf<Pair<Int, Int>>())
     private val ipv6PortPool = java.util.Collections.synchronizedList(mutableListOf<Pair<Int, Int>>())
     private val connectionGeneration = AtomicLong(0)
@@ -635,6 +637,7 @@ class TcpPeerVpnService : VpnService() {
             throw ProtocolException(authentication.field("Reason") ?: "Coordinator authentication failed")
         }
         Log.i(TAG, "Authenticated to coordinator using ${PqCrypto.KEM_ALG} + ${PqCrypto.CIPHER_ALG}")
+        updateConnecting("Discovering mapped TCP ports.")
         val observed = TcpPeerProtocol.readControl(controlInput)
         if (observed.command != "ENDPOINT-INFO") throw ProtocolException("Coordinator did not report the TCP mapping")
         val coordProbePortV4 = observed.field("Probe-Port-IPv4")?.toIntOrNull()?.takeIf { it in 1..65535 } ?: 0
@@ -651,7 +654,19 @@ class TcpPeerVpnService : VpnService() {
             normalizeEndpointAddress(observed.field("Address").orEmpty()),
             observed.field("Port")?.toIntOrNull() ?: config.directPort,
         )
-        val portPool = (0 until 8).map { config.directPort + it }
+        fun parsePool(header: String): List<Int> = observed.field(header)
+            ?.split(",")
+            ?.mapNotNull { it.trim().toIntOrNull()?.takeIf { p -> p in 1..65535 } }
+            ?.distinct()
+            .orEmpty()
+        val fallbackPool = parsePool("Port-Pool").ifEmpty { (0 until 8).map { config.directPort + it } }
+        val portPoolV4 = parsePool("Port-Pool-IPv4").ifEmpty { fallbackPool }
+        val portPoolV6 = parsePool("Port-Pool-IPv6").ifEmpty { fallbackPool }
+        activePortPoolV4 = portPoolV4
+        activePortPoolV6 = portPoolV6
+        activeDirectPorts[DirectFamily.IPV4] = portPoolV4.first()
+        activeDirectPorts[DirectFamily.IPV6] = portPoolV6.first()
+        Log.i(TAG, "Using Port-Pool: IPv4=${portPoolV4.joinToString(",")} IPv6=${portPoolV6.joinToString(",")} (control=:${config.directPort})")
         ipv4PortPool.clear()
         ipv6PortPool.clear()
         var endpointIpv4: PublicEndpoint? = null
@@ -671,37 +686,29 @@ class TcpPeerVpnService : VpnService() {
                     maxAttempts = 3,
                 )
                 if (result != null) return result
+                runCatching {
+                    writeCoordinatorControl(controlOutput, ControlMessage("PONG"))
+                }
                 Log.w(TAG, "Retrying endpoint pool query for ${familyLabel(family)} port=$port")
                 delay(250)
             }
             return null
         }
-        if (coordinatorFamily == DirectFamily.IPV4) {
-            if (localIpv4.isNotEmpty()) {
-                endpointIpv4 = observedEndpoint
-                ipv4PortPool.add(config.directPort to observedEndpoint.port)
-                portPool.drop(1).forEach { port ->
-                    queryPoolPortIndefinitely(DirectFamily.IPV4, port)?.let {
-                        ipv4PortPool.add(port to it.port)
-                    }
+        if (localIpv6.isNotEmpty()) {
+            portPoolV6.forEach { port ->
+                updateConnecting("Discovering mapped IPv6 port ($port).")
+                queryPoolPortIndefinitely(DirectFamily.IPV6, port)?.let {
+                    if (endpointIpv6 == null) endpointIpv6 = it
+                    ipv6PortPool.add(port to it.port)
                 }
             }
-        } else {
-            if (localIpv6.isNotEmpty()) {
-                endpointIpv6 = observedEndpoint
-                ipv6PortPool.add(config.directPort to observedEndpoint.port)
-                portPool.drop(1).forEach { port ->
-                    queryPoolPortIndefinitely(DirectFamily.IPV6, port)?.let {
-                        ipv6PortPool.add(port to it.port)
-                    }
-                }
-            }
-            if (localIpv4.isNotEmpty()) {
-                orderedPortPool(DirectFamily.IPV4, config.directPort).forEach { port ->
-                    queryPoolPortIndefinitely(DirectFamily.IPV4, port)?.let {
-                        if (endpointIpv4 == null) endpointIpv4 = it
-                        ipv4PortPool.add(port to it.port)
-                    }
+        }
+        if (localIpv4.isNotEmpty()) {
+            portPoolV4.forEach { port ->
+                updateConnecting("Discovering mapped IPv4 port ($port).")
+                queryPoolPortIndefinitely(DirectFamily.IPV4, port)?.let {
+                    if (endpointIpv4 == null) endpointIpv4 = it
+                    ipv4PortPool.add(port to it.port)
                 }
             }
         }
@@ -1536,7 +1543,27 @@ class TcpPeerVpnService : VpnService() {
                                     }
                                     if (transitionedToNoDirect) {
                                         closeTunnelOnly()
+                                        val staleMesh = synchronized(meshAdoptionLock) {
+                                            meshSocketKeys.remove(targetPeerId)
+                                            meshEndpoints.remove(targetPeerId)
+                                            meshCommitted.remove(targetPeerId)
+                                            meshSockets.remove(targetPeerId)
+                                        }
+                                        peerOutputs.remove(targetPeerId)
+                                        staleMesh?.let(::closeQuietly)
+                                        closeQuietly(directSocket)
+                                        directSocket = null
                                         updateNotification(ConnectionStatus.NO_DIRECT_CONNECTION)
+                                        val sent = runCatching {
+                                            writeCoordinatorControl(
+                                                controlOutput,
+                                                ControlMessage("PUNCH-READY", mapOf("Peer-ID" to targetPeerId)),
+                                            )
+                                        }.isSuccess
+                                        if (!sent) {
+                                            closeQuietly(coordinatorSocket)
+                                            activePrimaryTunToPeer?.cancel()
+                                        }
                                     }
                                     listInProgress.set(false)
                                     listRequestedAt.set(0L)
@@ -2326,6 +2353,18 @@ class TcpPeerVpnService : VpnService() {
         }
         if (primaryDead) {
             updateNotification(ConnectionStatus.NO_DIRECT_CONNECTION)
+        } else if (
+            peerId == activeVpnConfig?.targetPeerId &&
+            endpoint != "-" &&
+            !transport.isNullOrBlank() &&
+            transport != "-" &&
+            tunnel == null &&
+            !disconnectRequested.get() &&
+            !destroyed
+        ) {
+            Log.w(TAG, "Primary socket recovered for $peerId while tunnel is closed; forcing clean reconnect to re-establish VPN")
+            closeQuietly(coordinatorSocket)
+            activePrimaryTunToPeer?.cancel()
         }
     }
 
@@ -4077,19 +4116,28 @@ class TcpPeerVpnService : VpnService() {
         }
     }
 
-    private fun preferredDirectPort(family: DirectFamily, basePort: Int): Int =
-        basePort + (preferredPortOffsets[family] ?: 0)
+    private fun familyPool(family: DirectFamily, basePort: Int): List<Int> {
+        val pool = if (family == DirectFamily.IPV6) activePortPoolV6 else activePortPoolV4
+        return pool.ifEmpty { (0 until 8).map { basePort + it } }
+    }
+
+    private fun preferredDirectPort(family: DirectFamily, basePort: Int): Int {
+        val pool = familyPool(family, basePort)
+        val offset = preferredPortOffsets[family] ?: 0
+        return pool[offset % pool.size]
+    }
 
     private fun orderedPortPool(family: DirectFamily, basePort: Int): List<Int> {
+        val pool = familyPool(family, basePort)
         val offset = preferredPortOffsets[family] ?: 0
-        return (0 until 8).map { i -> basePort + ((offset + i) % 8) }
+        return pool.indices.map { i -> pool[(offset + i) % pool.size] }
     }
 
     private fun rotateDirectPort(family: DirectFamily, currentOrBasePort: Int, reason: String): Int {
-        val basePort = currentOrBasePort - (preferredPortOffsets[family] ?: 0)
-        val nextOffset = ((preferredPortOffsets[family] ?: 0) + 1) % 8
+        val pool = familyPool(family, currentOrBasePort)
+        val nextOffset = ((preferredPortOffsets[family] ?: 0) + 1) % pool.size
         preferredPortOffsets[family] = nextOffset
-        val nextPort = basePort + nextOffset
+        val nextPort = pool[nextOffset]
         activeDirectPorts[family] = nextPort
         Log.w(TAG, "Rotating ${familyLabel(family)} direct port to $nextPort ($reason)")
         return nextPort
@@ -4602,6 +4650,8 @@ class TcpPeerVpnService : VpnService() {
         lastRstEndpoints.clear()
         preferredPortOffsets.clear()
         activeDirectPorts.clear()
+        activePortPoolV4 = emptyList()
+        activePortPoolV6 = emptyList()
         inFlightSockets.forEach(::closeQuietly)
         inFlightSockets.clear()
         closeEndpointMappingSockets()

@@ -3,6 +3,7 @@ package com.tcppeer.android.vpn
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 
 enum class ConnectionStatus(val label: String) {
     DISCONNECTED("Disconnected"),
@@ -59,7 +60,7 @@ object TcpPeerRuntime {
     val pingTarget: StateFlow<TppPingRequest?> = mutablePingTarget.asStateFlow()
 
     fun update(transform: (VpnRuntimeState) -> VpnRuntimeState) {
-        mutableState.value = transform(mutableState.value)
+        mutableState.update(transform)
     }
 
     fun replace(value: VpnRuntimeState) {

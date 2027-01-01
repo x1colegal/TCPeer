@@ -756,9 +756,10 @@ class Server:
         return self._active_direct_ports.get(family, self.config.direct_port)
 
     def _advance_port_pool_offset(self, family: socket.AddressFamily, reason: str) -> int:
-        next_offset = (self._preferred_port_offsets.get(family, 0) + 1) % 8
+        base_pool = self._family_base_pool(family)
+        next_offset = (self._preferred_port_offsets.get(family, 0) + 1) % len(base_pool)
         self._preferred_port_offsets[family] = next_offset
-        next_port = self.config.direct_port + next_offset
+        next_port = base_pool[next_offset]
         self._active_direct_ports[family] = next_port
         LOG.warning(
             "Rotating %s direct port to %d (%s)",
@@ -768,9 +769,21 @@ class Server:
         )
         return next_port
 
+    def _family_base_pool(self, family: socket.AddressFamily) -> list[int]:
+        if family == socket.AF_INET6:
+            pool = getattr(self, "_assigned_port_pool_v6", None)
+        else:
+            pool = getattr(self, "_assigned_port_pool_v4", None)
+        return pool or [self.config.direct_port + i for i in range(8)]
+
     def _port_pool_list(self, family: socket.AddressFamily | None = None) -> list[int]:
-        offset = self._preferred_port_offsets.get(family, 0) if family is not None else 0
-        return [self.config.direct_port + ((offset + i) % 8) for i in range(8)]
+        if family is None:
+            pool_v4 = self._family_base_pool(socket.AF_INET)
+            pool_v6 = self._family_base_pool(socket.AF_INET6)
+            return list(dict.fromkeys([*pool_v6, *pool_v4]))
+        base_pool = self._family_base_pool(family)
+        offset = self._preferred_port_offsets.get(family, 0)
+        return [base_pool[(offset + i) % len(base_pool)] for i in range(len(base_pool))]
 
     @staticmethod
     def _format_port_pool(pool: list[tuple[int, int]]) -> str:
@@ -1126,6 +1139,26 @@ class Server:
             raise ProtocolError("coordinator did not report the observed endpoint")
         self._coord_probe_port_v4 = int(observed.get("Probe-Port-IPv4") or 0) if (observed.get("Probe-Port-IPv4") or "").isdigit() else 0
         self._coord_probe_port_v6 = int(observed.get("Probe-Port-IPv6") or 0) if (observed.get("Probe-Port-IPv6") or "").isdigit() else 0
+        def _parse_pool(header: str) -> list[int]:
+            return list(dict.fromkeys(
+                int(part.strip())
+                for part in (observed.get(header) or "").split(",")
+                if part.strip().isdigit() and 1 <= int(part.strip()) <= 65535
+            ))
+
+        pool_v4 = _parse_pool("Port-Pool-IPv4")
+        pool_v6 = _parse_pool("Port-Pool-IPv6")
+        fallback_pool = _parse_pool("Port-Pool") or [self.config.direct_port + i for i in range(8)]
+        self._assigned_port_pool_v4 = pool_v4 or fallback_pool
+        self._assigned_port_pool_v6 = pool_v6 or fallback_pool
+        self._active_direct_ports[socket.AF_INET] = self._assigned_port_pool_v4[0]
+        self._active_direct_ports[socket.AF_INET6] = self._assigned_port_pool_v6[0]
+        LOG.info(
+            "Using coordinator-assigned Port-Pool: IPv4=%s IPv6=%s (control=:%d)",
+            self._assigned_port_pool_v4,
+            self._assigned_port_pool_v6,
+            self.config.direct_port,
+        )
         observed_address = observed.get("Address") or ""
         try:
             observed_version = ipaddress.ip_address(observed_address).version
@@ -1135,37 +1168,38 @@ class Server:
         self._ipv6_port_pool = []
         if observed_version == 4:
             self._registered_ipv4 = observed_address
-            self._registered_port_ipv4 = int(observed.get("Port") or self.config.direct_port)
-            self._ipv4_port_pool.append((self.config.direct_port, self._registered_port_ipv4))
-            extra_v4 = await asyncio.gather(*(
-                self._query_observed_endpoint(socket.AF_INET, bind_port=p, max_attempts=1)
-                for p in self._port_pool_list()[1:]
+            v4_results = await asyncio.gather(*(
+                self._query_observed_endpoint(socket.AF_INET, bind_port=p, max_attempts=3)
+                for p in self._assigned_port_pool_v4
             ))
-            for port, obs in zip(self._port_pool_list()[1:], extra_v4):
+            for port, obs in zip(self._assigned_port_pool_v4, v4_results):
                 if obs:
+                    if not self._ipv4_port_pool:
+                        self._registered_ipv4, self._registered_port_ipv4 = obs
                     self._ipv4_port_pool.append((port, obs[1]))
+            if not self._ipv4_port_pool:
+                self._registered_port_ipv4 = int(observed.get("Port") or self._assigned_port_pool_v4[0])
         if observed_version == 6:
             self._registered_ipv6 = observed_address
-            self._registered_port_ipv6 = int(observed.get("Port") or self.config.direct_port)
-            self._ipv6_port_pool.append((self.config.direct_port, self._registered_port_ipv6))
-            extra_v6 = await asyncio.gather(*(
+            v6_results = await asyncio.gather(*(
                 self._query_observed_endpoint(socket.AF_INET6, bind_port=p, max_attempts=3)
-                for p in self._port_pool_list()[1:]
+                for p in self._assigned_port_pool_v6
             ))
-            for port, obs6 in zip(self._port_pool_list()[1:], extra_v6):
+            for port, obs6 in zip(self._assigned_port_pool_v6, v6_results):
                 if obs6:
+                    if not self._ipv6_port_pool:
+                        self._registered_ipv6, self._registered_port_ipv6 = obs6
                     self._ipv6_port_pool.append((port, obs6[1]))
-            first_v4, *rest_v4 = await asyncio.gather(
-                self._query_observed_endpoint(socket.AF_INET, bind_port=self.config.direct_port, max_attempts=15),
+            if not self._ipv6_port_pool:
+                self._registered_port_ipv6 = int(observed.get("Port") or self._assigned_port_pool_v6[0])
+            v4_results = await asyncio.gather(
+                self._query_observed_endpoint(socket.AF_INET, bind_port=self._assigned_port_pool_v4[0], max_attempts=15),
                 *(
                     self._query_observed_endpoint(socket.AF_INET, bind_port=p, max_attempts=3)
-                    for p in self._port_pool_list()[1:]
+                    for p in self._assigned_port_pool_v4[1:]
                 ),
             )
-            if first_v4:
-                self._registered_ipv4, self._registered_port_ipv4 = first_v4
-                self._ipv4_port_pool.append((self.config.direct_port, first_v4[1]))
-            for port, obs4 in zip(self._port_pool_list()[1:], rest_v4):
+            for port, obs4 in zip(self._assigned_port_pool_v4, v4_results):
                 if obs4:
                     if not self._registered_ipv4:
                         self._registered_ipv4, self._registered_port_ipv4 = obs4
