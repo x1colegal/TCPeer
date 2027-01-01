@@ -2,6 +2,12 @@
 
 All notable changes to TCPeer are documented in this file.
 
+## [1.0-beta.152] - 2027-01-01
+
+### Added
+- Coordinator broadcasts `PEER-DISCONECTED` (with `Peer-ID`) to every other connected peer in the network whenever a peer is marked disconnected (`src/tcppeer/coordinator.py`).
+- `server.py` and `TcpPeerVpnService.kt` unconditionally disconnect the peer on `PEER-DISCONECTED` (closing direct/mesh sockets, clearing state, resetting peer TCP flows on server, closing `tun0` if primary Exit Node, and marking the peer offline in the UI).
+
 ## [1.0-beta.151] - 2027-01-01
 
 ### Fixed

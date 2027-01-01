@@ -1608,6 +1608,56 @@ class TcpPeerVpnService : VpnService() {
                                 val probePort = message.field("Port")?.toIntOrNull()?.takeIf { it in 1..65535 } ?: 0
                                 closeCoordinatorProbeSocket(probeFamily, probePort)
                             }
+                            "PEER-DISCONECTED" -> {
+                                val discPeer = message.field("Peer-ID")?.trim().orEmpty()
+                                if (discPeer.isNotEmpty()) {
+                                    Log.w(TAG, "Received PEER-DISCONECTED peer_id=$discPeer; forcibly disconnecting peer")
+                                    val stale = synchronized(meshAdoptionLock) {
+                                        meshSocketKeys.remove(discPeer)
+                                        meshEndpoints.remove(discPeer)
+                                        meshCommitted.remove(discPeer)
+                                        meshSockets.remove(discPeer)
+                                    }
+                                    peerOutputs.remove(discPeer)
+                                    meshPunchActive.remove(discPeer)
+                                    meshConnecting.remove(discPeer)
+                                    meshReadySentAt.remove(discPeer)
+                                    stale?.let(::closeQuietly)
+                                    if (discPeer == targetPeerId) {
+                                        directSocket?.let(::closeQuietly)
+                                        directSocket = null
+                                        closeTunnelOnly()
+                                        TcpPeerRuntime.update { state ->
+                                            val updatedDevices = state.devices.map { d ->
+                                                if (d.peerId == discPeer) d.copy(online = false, connectedUsing = "-", transport = "-") else d
+                                            }
+                                            if (state.status == ConnectionStatus.TCP6_DIRECT || state.status == ConnectionStatus.TCP4_DIRECT) {
+                                                state.copy(
+                                                    status = ConnectionStatus.NO_DIRECT_CONNECTION,
+                                                    endpoint = "-",
+                                                    overlayIpv4 = "-",
+                                                    overlayIpv6 = "-",
+                                                    connectedAtMillis = null,
+                                                    detail = "The direct connection was lost. Reconnecting.",
+                                                    devices = updatedDevices,
+                                                )
+                                            } else {
+                                                state.copy(devices = updatedDevices)
+                                            }
+                                        }
+                                        updateNotification(ConnectionStatus.NO_DIRECT_CONNECTION)
+                                    } else {
+                                        TcpPeerRuntime.update { state ->
+                                            state.copy(
+                                                devices = state.devices.map { d ->
+                                                    if (d.peerId == discPeer) d.copy(online = false, connectedUsing = "-", transport = "-") else d
+                                                },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
                             "CONNECTION-DIED!!" -> {
                                 val diedPeer = message.field("Peer-ID") ?: ""
                                 val diedReason = message.field("Reason").orEmpty().ifBlank { "remote peer reported drop" }
@@ -2707,7 +2757,7 @@ class TcpPeerVpnService : VpnService() {
                 "AUTH-ERROR", "DISCONNECT", "ERROR" -> throw ProtocolException(
                     message.field("Reason") ?: "Coordinator rejected $phase",
                 )
-                "PEER-INFO", "PUNCH-GO", "PUNCH-FAILED", "PUNCH-SUCCESS", "CONNECTION-DIED!!" -> {
+                "PEER-INFO", "PUNCH-GO", "PUNCH-FAILED", "PUNCH-SUCCESS", "CONNECTION-DIED!!", "PEER-DISCONECTED" -> {
                     // Directory and punch notifications are asynchronous and
                     // may be queued immediately before a retrying REGISTER.
                     // The primary/mesh loops request fresh state after this

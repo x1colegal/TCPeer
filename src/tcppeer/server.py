@@ -1320,6 +1320,25 @@ class Server:
                 await self._start_coordinator_probe_sock(message)
             elif message.command == "CLOSE-COORDINATOR-PROBE-SOCK":
                 await self._close_coordinator_probe_sock(message)
+            elif message.command == "PEER-DISCONECTED":
+                peer_id = (message.get("Peer-ID") or "").strip()
+                if peer_id:
+                    LOG.warning("Coordinator sent PEER-DISCONECTED for %s; forcibly disconnecting peer", peer_id)
+                    stale = self.direct_writers.pop(peer_id, None)
+                    self._direct_owner_tokens.pop(peer_id, None)
+                    self._direct_owner_keys.pop(peer_id, None)
+                    self._direct_owner_peer_sessions.pop(peer_id, None)
+                    self._direct_owner_committed.discard(peer_id)
+                    prev_task = self._direct_connect_tasks.pop(peer_id, None)
+                    self._direct_connect_peer_sessions.pop(peer_id, None)
+                    if prev_task is not None and not prev_task.done():
+                        prev_task.cancel()
+                    self.store.update_peer(peer_id, transport="-", endpoint=None, online=False)
+                    if stale is not None:
+                        _close_with_reset(stale)
+                    reset_flows = getattr(self, "_reset_peer_tcp_flows", None)
+                    if reset_flows is not None:
+                        reset_flows(peer_id)
             elif message.command == "CONNECTION-DIED!!":
                 peer_id = (message.get("Peer-ID") or "").strip()
                 reason = (message.get("Reason") or "").strip()

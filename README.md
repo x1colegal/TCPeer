@@ -436,7 +436,7 @@ data-plane path.
 
 TPCP primarily operates on the Coordinator control connection (`:7443`).
 
-When a direct peer connection is established on the direct TCP port pool (`:7444`–`:7451` by default, starting from `direct_port`), both peers first perform a symmetric post-quantum encrypted handshake directly over that TCP socket:
+When a direct peer connection is established using the coordinator-assigned random TCP port pools (`Port-Pool-IPv4` / `Port-Pool-IPv6`, 8 independent random ports in `10000`–`65535` per family per peer, with `:7444` strictly reserved for local control and never used for punching/probing), both peers first perform a symmetric post-quantum encrypted handshake directly over that TCP socket:
 
 1. Each peer sends `KEM-HELLO` with its `Peer-ID`, `KEM-Alg: X25519MLKEM768`, `Cipher: AES-256-GCM`, and a fresh ephemeral `KEM-Pub` (`1216 bytes`: `ML-KEM-768 || X25519`).
 2. Role assignment is deterministic (`my_peer_id < remote_peer_id` is the initiator), safe under TCP Simultaneous-Open. The responder encapsulates to the initiator's public key and replies with `KEM-REPLY` (`KEM-CT`, `1120 bytes`).
@@ -488,7 +488,7 @@ Peers belonging to the same TCPeer network share a Secret Key (network password)
 TCPeer uses post-quantum hybrid **`X25519MLKEM768` + `AES-256-GCM`** encryption and password-bound authentication on **both** the coordinator control connection and **all** direct peer-to-peer/mesh connections:
 
 - **Coordinator control connection (`:7443`)**: The peer sends `KEM-HELLO` with a fresh ephemeral `X25519MLKEM768` public key (`1216 bytes`). The coordinator replies with `KEM-REPLY` (`1120-byte` ciphertext). Both sides derive directional `AES-256-GCM` keys with `HKDF-SHA256(salt=password, ikm=shared_secret, info=transcript_hash)`. The peer then sends `AUTH` (`Network`, `Peer-ID`, `Password`) **inside** the encrypted channel, and the coordinator verifies it in constant time.
-- **Direct peer-to-peer / mesh connections (`:7444`–`:7451`)**: Once the direct TCP socket connects, both peers run the symmetric `KEM-HELLO` / `KEM-REPLY` handshake (`my_peer_id < remote_peer_id` is the initiator), wrap the stream in `AES-256-GCM` records with monotonic 64-bit sequence nonces/AAD, and mutually exchange and verify `AUTH` (`Peer-ID`, `Password`) inside the encrypted channel before adopting the socket for VPN traffic.
+- **Direct peer-to-peer / mesh connections (random `Port-Pool-IPv4` / `Port-Pool-IPv6`)**: Once the direct TCP socket connects (using the coordinator-assigned random 8-port pool per family in `10000`–`65535`, keeping `:7444` reserved strictly for control), both peers run the symmetric `KEM-HELLO` / `KEM-REPLY` handshake (`my_peer_id < remote_peer_id` is the initiator), wrap the stream in `AES-256-GCM` records with monotonic 64-bit sequence nonces/AAD, and mutually exchange and verify `AUTH` (`Peer-ID`, `Password`) inside the encrypted channel before adopting the socket for VPN traffic.
 
 A fresh ephemeral `X25519MLKEM768` key pair is generated for every connection attempt on both the coordinator and direct P2P connections.
 
@@ -987,9 +987,10 @@ Typical defaults are:
 | Purpose | Protocol | Port |
 |---|---|---:|
 | Coordinator | TCP | 7443 |
-| Direct peer connection (8-port pool) | TCP | 7444–7451 |
+| Local peer control port (reserved) | TCP | 7444 |
+| Direct / mesh punch pools (`Port-Pool-IPv4` / `Port-Pool-IPv6`) | TCP | 8 random ports per family (`10000`–`65535`) |
 
-Both are configurable.
+`:7443` and `:7444` are configurable. The coordinator assigns separate, non-overlapping random 8-port pools for IPv4 and IPv6 in `ENDPOINT-INFO`, never selects `:7444` for punching or inbound SYN probes, and uses slot 0 of each family's pool as its primary public punch port.
 
 TCPeer does not require an outer UDP data-plane port.
 
