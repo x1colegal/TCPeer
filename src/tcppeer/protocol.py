@@ -19,8 +19,8 @@ COMMANDS = frozenset(
         "KEM-HELLO", "KEM-REPLY",
         "REGISTER", "REGISTER-OK", "PEER-INFO",
         "PUNCH-REQUEST", "OVERLAY-UPDATE", "CLIENT-ERROR", "RENAME-DEVICE", "RENAME-OK", "PEER-REMOVED", "PEER-DISCONNECTED",
-        "ENDPOINT-INFO", "ENDPOINT-QUERY", "GET-NEW-CONTROL-PORT", "NEW-CONTROL-PORT", "GET-PORT-POOL-INFO", "PORT-POOL-INFO", "WHERE-IS-THE-PROBE-PORT?", "HERE-IS-THE-PROBE-PORT!", "PUNCH-READY", "PUNCH-GO", "PUNCH-SUCCESS", "PUNCH-FAILED", "PING", "PONG",
-        "KEEPALIVE", "TPP-PING", "TPP-PONG", "IS-TCP-ALIVE?", "TCP-IS-ALIVE!",
+        "ENDPOINT-INFO", "ENDPOINT-QUERY", "GET-NEW-CONTROL-PORT", "NEW-CONTROL-PORT", "GET-PORT-POOL-INFO", "PORT-POOL-INFO", "WHERE-ARE-THE-PROBE-PORTS?", "HERE-ARE-THE-PROBE-PORTS!", "PUNCH-READY", "PUNCH-GO", "PUNCH-SUCCESS", "PUNCH-FAILED", "PING", "PONG",
+        "KEEPALIVE", "TPP-PING", "TPP-PONG", "IS-TCP-ALIVE?", "YES-TCP-IS-ALIVE!",
         "TPAP-GET", "TPAP-REPLY",
         "BYE!", "BYE-ACK",
         "CONNECTION-DIED!!",
@@ -402,7 +402,7 @@ def encode_data(packet: bytes) -> bytes:
 
 def encode_data_plane_control(command: str) -> bytes:
     """Encode a top-level TPCP liveness command for the direct stream."""
-    if command not in {"PING", "KEEPALIVE", "PONG", "IS-TCP-ALIVE?", "TCP-IS-ALIVE!"}:
+    if command not in {"PING", "KEEPALIVE", "PONG", "IS-TCP-ALIVE?", "YES-TCP-IS-ALIVE!"}:
         raise ProtocolError("invalid data-plane TPCP command")
     return f"TPCP/2 {command}\r\n\r\n".encode("ascii")
 
@@ -773,12 +773,12 @@ async def read_data(
                 continue
             if message == encode_data_plane_control("IS-TCP-ALIVE?"):
                 if writer is not None:
-                    writer.write(encode_data_plane_control("TCP-IS-ALIVE!"))
+                    writer.write(encode_data_plane_control("YES-TCP-IS-ALIVE!"))
                     await writer.drain()
                 if activity is not None:
                     activity()
                 continue
-            if message in {encode_data_plane_control("PONG"), encode_data_plane_control("TCP-IS-ALIVE!")}:
+            if message in {encode_data_plane_control("PONG"), encode_data_plane_control("YES-TCP-IS-ALIVE!")}:
                 if pong is not None:
                     pong()
                 if activity is not None:

@@ -336,7 +336,7 @@ object TcpPeerProtocol {
     }
 
     fun writeDataPlaneControl(output: OutputStream, command: String) {
-        require(command == "PING" || command == "KEEPALIVE" || command == "PONG" || command == "IS-TCP-ALIVE?" || command == "TCP-IS-ALIVE!")
+        require(command == "PING" || command == "KEEPALIVE" || command == "PONG" || command == "IS-TCP-ALIVE?" || command == "YES-TCP-IS-ALIVE!")
         output.write("TPCP/2 $command\r\n\r\n".toByteArray(StandardCharsets.US_ASCII))
         output.flush()
     }
@@ -405,11 +405,11 @@ object TcpPeerProtocol {
                             continue
                         }
                         "IS-TCP-ALIVE?" -> {
-                            output?.let { synchronized(it) { writeDataPlaneControl(it, "TCP-IS-ALIVE!") } }
+                            output?.let { synchronized(it) { writeDataPlaneControl(it, "YES-TCP-IS-ALIVE!") } }
                             activity?.invoke()
                             continue
                         }
-                        "PONG", "TCP-IS-ALIVE!" -> {
+                        "PONG", "YES-TCP-IS-ALIVE!" -> {
                             pong?.invoke()
                             activity?.invoke()
                             continue
@@ -491,10 +491,10 @@ object TcpPeerProtocol {
                             activity?.invoke()
                         }
                         "IS-TCP-ALIVE?" -> {
-                            output?.let { synchronized(it) { writeDataPlaneControl(it, "TCP-IS-ALIVE!") } }
+                            output?.let { synchronized(it) { writeDataPlaneControl(it, "YES-TCP-IS-ALIVE!") } }
                             activity?.invoke()
                         }
-                        "PONG", "TCP-IS-ALIVE!" -> {
+                        "PONG", "YES-TCP-IS-ALIVE!" -> {
                             pong?.invoke()
                             activity?.invoke()
                         }
@@ -550,7 +550,7 @@ private fun InputStream.readDataPlaneTpcp(first: Int): ControlMessage {
         }
     }
     val message = TcpPeerProtocol.readControl(ByteArrayInputStream(bytes.copyOf(size)))
-    if (message.command !in setOf("PING", "KEEPALIVE", "PONG", "IS-TCP-ALIVE?", "TCP-IS-ALIVE!", "TPP-PING", "TPP-PONG", "TPAP-GET", "TPAP-REPLY", "BYE!", "BYE-ACK"))
+    if (message.command !in setOf("PING", "KEEPALIVE", "PONG", "IS-TCP-ALIVE?", "YES-TCP-IS-ALIVE!", "TPP-PING", "TPP-PONG", "TPAP-GET", "TPAP-REPLY", "BYE!", "BYE-ACK"))
         throw ProtocolException("Invalid data-plane TPCP message")
     return message
 }

@@ -963,13 +963,13 @@ class Coordinator:
                 ",".join(peer.secondary_ipv4) or "-",
                 ",".join(peer.secondary_ipv6) or "-",
             )
-        elif message.command == "WHERE-IS-THE-PROBE-PORT?":
+        elif message.command == "WHERE-ARE-THE-PROBE-PORTS?":
             probe_fields: dict[str, str] = {}
             if self._probe_port_v4:
                 probe_fields["Probe-Port-IPv4"] = str(self._probe_port_v4)
             if self._probe_port_v6:
                 probe_fields["Probe-Port-IPv6"] = str(self._probe_port_v6)
-            await self.send(peer.writer, "HERE-IS-THE-PROBE-PORT!", **probe_fields)
+            await self.send(peer.writer, "HERE-ARE-THE-PROBE-PORTS!", **probe_fields)
         elif message.command == "PEER-INFO" and message.get("Action") == "List-Request":
             await self._send_device_list(peer)
         elif message.command == "CLIENT-ERROR":

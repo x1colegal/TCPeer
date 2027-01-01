@@ -1197,11 +1197,11 @@ class Server:
             reader, writer, observed = await _handshake_once(assigned_ctrl, assigned_ctrl)
         self._coordinator_writer = writer
         LOG.info("Authenticated to coordinator using %s + %s (control=:%d)", KEM_ALG, CIPHER_ALG, assigned_ctrl or self.config.direct_port)
-        writer.write(ControlMessage("WHERE-IS-THE-PROBE-PORT?", {}).encode())
+        writer.write(ControlMessage("WHERE-ARE-THE-PROBE-PORTS?", {}).encode())
         await writer.drain()
         probe_reply = await read_control(reader)
-        if probe_reply.command != "HERE-IS-THE-PROBE-PORT!":
-            raise ProtocolError(f"coordinator did not send HERE-IS-THE-PROBE-PORT! (got {probe_reply.command})")
+        if probe_reply.command != "HERE-ARE-THE-PROBE-PORTS!":
+            raise ProtocolError(f"coordinator did not send HERE-ARE-THE-PROBE-PORTS! (got {probe_reply.command})")
         self._coord_probe_port_v4 = int(probe_reply.get("Probe-Port-IPv4") or 0) if (probe_reply.get("Probe-Port-IPv4") or "").isdigit() else 0
         self._coord_probe_port_v6 = int(probe_reply.get("Probe-Port-IPv6") or 0) if (probe_reply.get("Probe-Port-IPv6") or "").isdigit() else 0
         def _parse_pool(header: str) -> list[int]:

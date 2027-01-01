@@ -2,6 +2,12 @@
 
 All notable changes to TCPeer are documented in this file.
 
+## [1.0-beta.159] - 2027-01-01
+
+### Changed
+- Renamed `TCP-IS-ALIVE!` to `YES-TCP-IS-ALIVE!` (`protocol.py`, `TcpPeerProtocol.kt`).
+- Pluralized `WHERE-IS-THE-PROBE-PORT?` / `HERE-IS-THE-PROBE-PORT!` to `WHERE-ARE-THE-PROBE-PORTS?` / `HERE-ARE-THE-PROBE-PORTS!` (`protocol.py`, `coordinator.py`, `server.py`, `TcpPeerVpnService.kt`).
+
 ## [1.0-beta.158] - 2027-01-01
 
 ### Changed

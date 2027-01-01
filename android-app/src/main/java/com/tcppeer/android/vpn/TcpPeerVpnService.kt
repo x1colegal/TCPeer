@@ -676,10 +676,10 @@ class TcpPeerVpnService : VpnService() {
         var controlOutput: java.io.OutputStream = controlPair.second
         activeCoordinatorOutput = controlOutput
         Log.i(TAG, "Authenticated to coordinator using ${PqCrypto.KEM_ALG} + ${PqCrypto.CIPHER_ALG} (control=:${assignedControlPort ?: config.directPort})")
-        writeCoordinatorControl(controlOutput, ControlMessage("WHERE-IS-THE-PROBE-PORT?"))
+        writeCoordinatorControl(controlOutput, ControlMessage("WHERE-ARE-THE-PROBE-PORTS?"))
         val probeReply = TcpPeerProtocol.readControl(controlInput)
-        if (probeReply.command != "HERE-IS-THE-PROBE-PORT!") {
-            throw ProtocolException("Coordinator did not send HERE-IS-THE-PROBE-PORT! (got ${probeReply.command})")
+        if (probeReply.command != "HERE-ARE-THE-PROBE-PORTS!") {
+            throw ProtocolException("Coordinator did not send HERE-ARE-THE-PROBE-PORTS! (got ${probeReply.command})")
         }
         val coordProbePortV4 = probeReply.field("Probe-Port-IPv4")?.toIntOrNull()?.takeIf { it in 1..65535 } ?: 0
         val coordProbePortV6 = probeReply.field("Probe-Port-IPv6")?.toIntOrNull()?.takeIf { it in 1..65535 } ?: 0
