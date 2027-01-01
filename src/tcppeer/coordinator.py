@@ -221,6 +221,7 @@ class Coordinator:
         self._probe_port_v4: int = 0
         self._probe_port_v6: int = 0
         self._allocated_port_pools: dict[tuple[str, str], list[int]] = {}
+        self._allocated_control_ports: dict[tuple[str, str], int] = {}
         self._stopping = False
 
     def _allocate_port_pool(
@@ -239,6 +240,10 @@ class Coordinator:
         for k, existing in pools.items():
             if k != (network, peer_id):
                 used.update(existing)
+        ctrl_ports = getattr(self, "_allocated_control_ports", None) or {}
+        for k, ctrl_port in ctrl_ports.items():
+            if k != (network, peer_id):
+                used.add(ctrl_port)
         pool: list[int] = []
         picked: set[int] = set()
         for _ in range(512):
@@ -449,6 +454,7 @@ class Coordinator:
 
     async def handle_client(self, reader, writer) -> None:
         peer: RegisteredPeer | None = None
+        is_bootstrap = False
         transport_socket = writer.get_extra_info("socket")
         if transport_socket is not None and hasattr(transport_socket, "setsockopt"):
             # asyncio enables TCP_NODELAY automatically. Keep Nagle enabled on
@@ -523,6 +529,7 @@ class Coordinator:
                 },
             )
             cipher = AesGcmCipher(send_key=k_s2c, recv_key=k_c2s)
+            raw_reader = reader
             raw_writer = writer
             reader = EncryptedStreamReader(reader, cipher)
             writer = EncryptedStreamWriter(writer, cipher)
@@ -541,6 +548,42 @@ class Coordinator:
                 return
             encrypted = True
             key = (network, peer_id)
+            ctrl_ports = getattr(self, "_allocated_control_ports", None)
+            if ctrl_ports is None:
+                ctrl_ports = {}
+                self._allocated_control_ports = ctrl_ports
+            claimed_ctrl_raw = (enc_auth.get("Control-Port") or "").strip()
+            claimed_ctrl = (
+                int(claimed_ctrl_raw)
+                if claimed_ctrl_raw.isdigit() and 10000 <= int(claimed_ctrl_raw) <= 65535
+                else 0
+            )
+            if claimed_ctrl == 0:
+                control_port = self._allocate_port_pool(network, peer_id, pool_size=1)[0]
+                ctrl_ports[key] = control_port
+                LOG.info(
+                    "Bootstrap control on :7444 from %s (%s); assigned Control-Port=%d",
+                    peer_id,
+                    observed_address,
+                    control_port,
+                )
+                is_bootstrap = True
+                await self.send(writer, "AUTH-OK", **{"Peer-ID": peer_id})
+                await self.send(
+                    writer,
+                    "ENDPOINT-INFO",
+                    Address=observed_address,
+                    Port=str(observed_port),
+                    **{"Control-Port": str(control_port)},
+                )
+                try:
+                    bye_msg = await asyncio.wait_for(read_control(reader, self.config.max_message_size), timeout=2.0)
+                    if bye_msg.command == "BYE!":
+                        await self.send(writer, "BYE-ACK")
+                except (asyncio.TimeoutError, ConnectionError, OSError, ProtocolError, asyncio.IncompleteReadError):
+                    pass
+                return
+            ctrl_ports[key] = claimed_ctrl
             old = self.peers.get(key)
             if old is not None:
                 try:
@@ -560,23 +603,25 @@ class Coordinator:
             self.known_peers[key] = known
             self._persist(known)
             LOG.info(
-                "Peer %s authenticated on network %s from %s (%s)",
+                "Peer %s authenticated on network %s from %s Control-Port=%d (%s)",
                 peer_id,
                 network,
                 observed_address,
+                claimed_ctrl,
                 f"{KEM_ALG}+{CIPHER_ALG}",
             )
             await self.send(writer, "AUTH-OK", **{"Peer-ID": peer_id})
-            pool_v4 = self._allocate_port_pool(network, peer_id)
-            pool_v6 = self._allocate_port_pool(network, peer_id, exclude=set(pool_v4))
+            pool_v4 = self._allocate_port_pool(network, peer_id, exclude={claimed_ctrl})
+            pool_v6 = self._allocate_port_pool(network, peer_id, exclude=set(pool_v4) | {claimed_ctrl})
             pools = getattr(self, "_allocated_port_pools", None)
             if pools is None:
                 pools = {}
                 self._allocated_port_pools = pools
-            pools[(network, peer_id)] = [*pool_v4, *pool_v6]
+            pools[(network, peer_id)] = [claimed_ctrl, *pool_v4, *pool_v6]
             ep_fields = {
                 "Address": observed_address,
                 "Port": str(observed_port),
+                "Control-Port": str(claimed_ctrl),
                 "Port-Pool-IPv4": ",".join(str(p) for p in pool_v4),
                 "Port-Pool-IPv6": ",".join(str(p) for p in pool_v6),
             }
@@ -617,6 +662,8 @@ class Coordinator:
                 del self.peers[(peer.network, peer.peer_id)]
                 if hasattr(self, "_allocated_port_pools"):
                     self._allocated_port_pools.pop((peer.network, peer.peer_id), None)
+                if hasattr(self, "_allocated_control_ports"):
+                    self._allocated_control_ports.pop((peer.network, peer.peer_id), None)
                 self._punch_busy_until.pop((peer.network, peer.peer_id), None)
                 for pair in [k for k in self._pair_candidate_cursor if k[0] == peer.network and peer.peer_id in (k[1], k[2])]:
                     self._pair_candidate_cursor.pop(pair, None)
@@ -654,7 +701,11 @@ class Coordinator:
                             await self.send(other_peer.writer, "PEER-DISCONNECTED", **{"Peer-ID": peer.peer_id})
                         except (ConnectionError, OSError):
                             pass
-            _close_with_reset(writer)
+            if is_bootstrap:
+                if not writer.is_closing():
+                    writer.close()
+            else:
+                _close_with_reset(writer)
             try:
                 await writer.wait_closed()
             except ConnectionError:

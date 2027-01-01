@@ -46,7 +46,7 @@ class CoordinatorLivenessTests(unittest.IsolatedAsyncioTestCase):
                 "Network": "home",
                 "Peer-ID": "phone",
             }),
-            ControlMessage("AUTH", {"Network": "home", "Peer-ID": "phone", "Password": "secret"}),
+            ControlMessage("AUTH", {"Network": "home", "Peer-ID": "phone", "Password": "secret", "Control-Port": "25000"}),
         ]
 
         # Drive the connection into the authenticated loop.

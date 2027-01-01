@@ -2,6 +2,11 @@
 
 All notable changes to TCPeer are documented in this file.
 
+## [1.0-beta.155] - 2027-01-01
+
+### Added
+- Dynamic coordinator-assigned `Control-Port` migration (`coordinator.py`, `server.py`, `TcpPeerVpnService.kt`): peers bootstrap on `:7444`, receive a unique random `Control-Port` (`10000..65535`, excluded from all peer port pools and `:7444`), close `:7444` using the encrypted `BYE!` / `BYE-ACK` flow, and re-open the control session on the assigned `Control-Port` to prevent NAT port collisions on `:7444`.
+
 ## [1.0-beta.154] - 2027-01-01
 
 ### Fixed

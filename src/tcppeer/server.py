@@ -1112,39 +1112,80 @@ class Server:
 
     async def _control_session(self) -> None:
         self._refresh_direct_bind_addresses()
-        reader, writer = await self._open_coordinator_connection()
-        kem_pub, kem_sk = pq_keygen()
-        writer.write(ControlMessage("KEM-HELLO", {
-            "KEM-Alg": KEM_ALG,
-            "KEM-Pub": encode_b64(kem_pub),
-            "Cipher": CIPHER_ALG,
-            "Network": self.config.network,
-            "Peer-ID": self.config.peer_id,
-        }).encode())
-        await writer.drain()
-        kem_reply = await read_control(reader)
-        if kem_reply.command != "KEM-REPLY":
-            raise ProtocolError(kem_reply.get("Reason", "coordinator rejected KEM-HELLO"))
-        kem_ct = decode_b64(kem_reply.get("KEM-CT") or "")
-        shared_secret = pq_decap(kem_ct, kem_sk)
-        k_c2s, k_s2c = derive_session_keys(shared_secret, self.config.secret, kem_pub, kem_ct)
-        cipher = AesGcmCipher(send_key=k_c2s, recv_key=k_s2c)
-        reader = EncryptedStreamReader(reader, cipher)
-        writer = EncryptedStreamWriter(writer, cipher)
+
+        async def _handshake_once(
+            bind_port: int,
+            claimed_control_port: int | None = None,
+        ) -> tuple[EncryptedStreamReader, EncryptedStreamWriter, ControlMessage]:
+            reader, writer = await self._open_coordinator_connection(bind_port=bind_port)
+            kem_pub, kem_sk = pq_keygen()
+            writer.write(ControlMessage("KEM-HELLO", {
+                "KEM-Alg": KEM_ALG,
+                "KEM-Pub": encode_b64(kem_pub),
+                "Cipher": CIPHER_ALG,
+                "Network": self.config.network,
+                "Peer-ID": self.config.peer_id,
+            }).encode())
+            await writer.drain()
+            kem_reply = await read_control(reader)
+            if kem_reply.command != "KEM-REPLY":
+                _close_with_reset(writer)
+                raise ProtocolError(kem_reply.get("Reason", "coordinator rejected KEM-HELLO"))
+            kem_ct = decode_b64(kem_reply.get("KEM-CT") or "")
+            shared_secret = pq_decap(kem_ct, kem_sk)
+            k_c2s, k_s2c = derive_session_keys(shared_secret, self.config.secret, kem_pub, kem_ct)
+            cipher = AesGcmCipher(send_key=k_c2s, recv_key=k_s2c)
+            enc_reader = EncryptedStreamReader(reader, cipher)
+            enc_writer = EncryptedStreamWriter(writer, cipher)
+            auth_fields = {
+                "Network": self.config.network,
+                "Peer-ID": self.config.peer_id,
+                "Password": self.config.secret,
+            }
+            if claimed_control_port is not None:
+                auth_fields["Control-Port"] = str(claimed_control_port)
+            enc_writer.write(ControlMessage("AUTH", auth_fields).encode())
+            await enc_writer.drain()
+            response = await read_control(enc_reader)
+            if response.command != "AUTH-OK":
+                _close_with_reset(enc_writer)
+                raise ProtocolError(response.get("Reason", "authentication failed"))
+            observed_msg = await read_control(enc_reader)
+            if observed_msg.command != "ENDPOINT-INFO":
+                _close_with_reset(enc_writer)
+                raise ProtocolError("coordinator did not report the observed endpoint")
+            return enc_reader, enc_writer, observed_msg
+
+        reader, writer, observed = await _handshake_once(self.config.direct_port, None)
+        assigned_ctrl_raw = (observed.get("Control-Port") or "").strip()
+        assigned_ctrl = (
+            int(assigned_ctrl_raw)
+            if assigned_ctrl_raw.isdigit() and 10000 <= int(assigned_ctrl_raw) <= 65535
+            else 0
+        )
+        if assigned_ctrl and assigned_ctrl != self.config.direct_port:
+            LOG.info(
+                "Sending BYE! on bootstrap coordinator socket :%d and migrating control to :%d",
+                self.config.direct_port,
+                assigned_ctrl,
+            )
+            try:
+                writer.write(ControlMessage("BYE!", {}).encode())
+                await writer.drain()
+                ack = await asyncio.wait_for(read_control(reader), timeout=2.0)
+                if ack.command == "BYE-ACK":
+                    LOG.debug("Received BYE-ACK on bootstrap socket :%d", self.config.direct_port)
+            except (asyncio.TimeoutError, ConnectionError, OSError, ProtocolError, asyncio.IncompleteReadError):
+                pass
+            if not writer.is_closing():
+                writer.close()
+            try:
+                await writer.wait_closed()
+            except (ConnectionError, OSError):
+                pass
+            reader, writer, observed = await _handshake_once(assigned_ctrl, assigned_ctrl)
         self._coordinator_writer = writer
-        writer.write(ControlMessage("AUTH", {
-            "Network": self.config.network,
-            "Peer-ID": self.config.peer_id,
-            "Password": self.config.secret,
-        }).encode())
-        await writer.drain()
-        response = await read_control(reader)
-        if response.command != "AUTH-OK":
-            raise ProtocolError(response.get("Reason", "authentication failed"))
-        LOG.info("Authenticated to coordinator using %s + %s", KEM_ALG, CIPHER_ALG)
-        observed = await read_control(reader)
-        if observed.command != "ENDPOINT-INFO":
-            raise ProtocolError("coordinator did not report the observed endpoint")
+        LOG.info("Authenticated to coordinator using %s + %s (control=:%d)", KEM_ALG, CIPHER_ALG, assigned_ctrl or self.config.direct_port)
         self._coord_probe_port_v4 = int(observed.get("Probe-Port-IPv4") or 0) if (observed.get("Probe-Port-IPv4") or "").isdigit() else 0
         self._coord_probe_port_v6 = int(observed.get("Probe-Port-IPv6") or 0) if (observed.get("Probe-Port-IPv6") or "").isdigit() else 0
         def _parse_pool(header: str) -> list[int]:
@@ -2072,12 +2113,13 @@ class Server:
                 return_exceptions=True,
             )
 
-    async def _open_coordinator_connection(self):
-        """Use the direct local TCP port so the observed mapping is relevant."""
+    async def _open_coordinator_connection(self, bind_port: int | None = None):
+        """Use the requested local TCP control port (starts on :7444, then migrates to Control-Port)."""
         pending = getattr(self, "_pending_coordinator_connection", None)
-        if pending is not None:
+        if pending is not None and bind_port in (None, self.config.direct_port):
             self._pending_coordinator_connection = None
             return pending
+        effective_port = self.config.direct_port if bind_port is None else bind_port
         loop = asyncio.get_running_loop()
         results = await self._resolve_coordinator_endpoints()
         # Enforce TCPeer's no-IPv4-fallback policy: whenever this host has a
@@ -2107,7 +2149,7 @@ class Server:
                 if hasattr(socket, "SO_REUSEPORT"):
                     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
                 try:
-                    sock.bind((local_address, self.config.direct_port))
+                    sock.bind((local_address, effective_port))
                     await loop.sock_connect(sock, address)
                     selected_address = str(sock.getsockname()[0]).split("%", 1)[0]
                     if family == socket.AF_INET6 and is_usable_ipv6(selected_address):

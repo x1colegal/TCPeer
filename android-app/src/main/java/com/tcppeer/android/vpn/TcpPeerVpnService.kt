@@ -620,48 +620,84 @@ class TcpPeerVpnService : VpnService() {
                 "IPv6=${localIpv6.joinToString { it.hostAddress?.substringBefore('%').orEmpty() }}$rawLinkFlags",
         )
         activeLocalIpv6 = localIpv6.firstOrNull()?.hostAddress?.substringBefore('%')
-        val coordinator = publishCoordinatorSocket(
-            generation,
-            openCoordinator(config, localIpv6.isNotEmpty(), physicalNetwork, localIpv6.firstOrNull()),
-        )
-        var controlInput: java.io.InputStream = coordinator.getInputStream()
-        var controlOutput: java.io.OutputStream = coordinator.getOutputStream()
-        activeCoordinatorOutput = controlOutput
+        fun performCoordinatorHandshake(
+            bindPort: Int,
+            claimedControlPort: Int? = null,
+        ): Triple<Socket, Pair<java.io.InputStream, java.io.OutputStream>, ControlMessage> {
+            val sock = publishCoordinatorSocket(
+                generation,
+                openCoordinator(config, localIpv6.isNotEmpty(), physicalNetwork, localIpv6.firstOrNull(), bindPort),
+            )
+            var inp: java.io.InputStream = sock.getInputStream()
+            var out: java.io.OutputStream = sock.getOutputStream()
+            activeCoordinatorOutput = out
+            val kemKeyPair = PqCrypto.keygen()
+            writeCoordinatorControl(out, ControlMessage("KEM-HELLO", linkedMapOf(
+                "KEM-Alg" to PqCrypto.KEM_ALG,
+                "KEM-Pub" to PqCrypto.encodeB64(kemKeyPair.pk),
+                "Cipher" to PqCrypto.CIPHER_ALG,
+                "Network" to config.network,
+                "Peer-ID" to config.peerId,
+            )))
+            val kemReply = TcpPeerProtocol.readControl(inp)
+            if (kemReply.command != "KEM-REPLY") {
+                closeQuietly(sock)
+                throw ProtocolException(kemReply.field("Reason") ?: "Coordinator rejected KEM-HELLO")
+            }
+            val kemCt = PqCrypto.decodeB64(kemReply.field("KEM-CT").orEmpty())
+            val sharedSecret = PqCrypto.decap(kemCt, kemKeyPair.sk)
+            val sessionKeys = PqCrypto.deriveSessionKeys(sharedSecret, config.secret, kemKeyPair.pk, kemCt)
+            val cipher = AesGcmCipher(sendKey = sessionKeys.c2s, recvKey = sessionKeys.s2c)
+            inp = EncryptedInputStream(inp, cipher)
+            out = EncryptedOutputStream(out, cipher)
+            activeCoordinatorOutput = out
+            val authFields = linkedMapOf(
+                "Network" to config.network,
+                "Peer-ID" to config.peerId,
+                "Password" to config.secret,
+            )
+            if (claimedControlPort != null) {
+                authFields["Control-Port"] = claimedControlPort.toString()
+            }
+            writeCoordinatorControl(out, ControlMessage("AUTH", authFields))
+            val authentication = TcpPeerProtocol.readControl(inp)
+            if (authentication.command != "AUTH-OK") {
+                closeQuietly(sock)
+                throw ProtocolException(authentication.field("Reason") ?: "Coordinator authentication failed")
+            }
+            val info = TcpPeerProtocol.readControl(inp)
+            if (info.command != "ENDPOINT-INFO") {
+                closeQuietly(sock)
+                throw ProtocolException("Coordinator did not report the TCP mapping")
+            }
+            return Triple(sock, inp to out, info)
+        }
 
         updateConnecting("Authenticating with coordinator (X25519MLKEM768 + AES-256-GCM).")
-        val kemKeyPair = PqCrypto.keygen()
-        writeCoordinatorControl(controlOutput, ControlMessage("KEM-HELLO", linkedMapOf(
-            "KEM-Alg" to PqCrypto.KEM_ALG,
-            "KEM-Pub" to PqCrypto.encodeB64(kemKeyPair.pk),
-            "Cipher" to PqCrypto.CIPHER_ALG,
-            "Network" to config.network,
-            "Peer-ID" to config.peerId,
-        )))
-        val kemReply = TcpPeerProtocol.readControl(controlInput)
-        if (kemReply.command != "KEM-REPLY") {
-            throw ProtocolException(kemReply.field("Reason") ?: "Coordinator rejected KEM-HELLO")
+        var (coordinator, controlPair, observed) = performCoordinatorHandshake(config.directPort, null)
+        val assignedControlPort = observed.field("Control-Port")?.toIntOrNull()
+            ?.takeIf { it in 10000..65535 && it != config.directPort }
+        if (assignedControlPort != null) {
+            Log.i(TAG, "Sending BYE! on bootstrap coordinator socket :${config.directPort} and migrating control to :$assignedControlPort")
+            runCatching {
+                coordinator.soTimeout = 2_000
+                writeCoordinatorControl(controlPair.second, ControlMessage("BYE!"))
+                val ack = TcpPeerProtocol.readControl(controlPair.first)
+                if (ack.command == "BYE-ACK") {
+                    Log.d(TAG, "Received BYE-ACK on bootstrap socket :${config.directPort}")
+                }
+            }
+            closeQuietly(coordinator)
+            val migrated = performCoordinatorHandshake(assignedControlPort, assignedControlPort)
+            coordinator = migrated.first
+            controlPair = migrated.second
+            observed = migrated.third
         }
-        val kemCt = PqCrypto.decodeB64(kemReply.field("KEM-CT").orEmpty())
-        val sharedSecret = PqCrypto.decap(kemCt, kemKeyPair.sk)
-        val sessionKeys = PqCrypto.deriveSessionKeys(sharedSecret, config.secret, kemKeyPair.pk, kemCt)
-        val coordinatorCipher = AesGcmCipher(sendKey = sessionKeys.c2s, recvKey = sessionKeys.s2c)
-        controlInput = EncryptedInputStream(controlInput, coordinatorCipher)
-        controlOutput = EncryptedOutputStream(controlOutput, coordinatorCipher)
+        var controlInput: java.io.InputStream = controlPair.first
+        var controlOutput: java.io.OutputStream = controlPair.second
         activeCoordinatorOutput = controlOutput
-
-        writeCoordinatorControl(controlOutput, ControlMessage("AUTH", linkedMapOf(
-            "Network" to config.network,
-            "Peer-ID" to config.peerId,
-            "Password" to config.secret,
-        )))
-        val authentication = TcpPeerProtocol.readControl(controlInput)
-        if (authentication.command != "AUTH-OK") {
-            throw ProtocolException(authentication.field("Reason") ?: "Coordinator authentication failed")
-        }
-        Log.i(TAG, "Authenticated to coordinator using ${PqCrypto.KEM_ALG} + ${PqCrypto.CIPHER_ALG}")
+        Log.i(TAG, "Authenticated to coordinator using ${PqCrypto.KEM_ALG} + ${PqCrypto.CIPHER_ALG} (control=:${assignedControlPort ?: config.directPort})")
         updateConnecting("Discovering mapped TCP ports.")
-        val observed = TcpPeerProtocol.readControl(controlInput)
-        if (observed.command != "ENDPOINT-INFO") throw ProtocolException("Coordinator did not report the TCP mapping")
         val coordProbePortV4 = observed.field("Probe-Port-IPv4")?.toIntOrNull()?.takeIf { it in 1..65535 } ?: 0
         val coordProbePortV6 = observed.field("Probe-Port-IPv6")?.toIntOrNull()?.takeIf { it in 1..65535 } ?: 0
         preferredPortOffsets.clear()
@@ -3087,6 +3123,7 @@ class TcpPeerVpnService : VpnService() {
         preferIpv6: Boolean,
         physicalNetwork: Network?,
         preferredBindIpv6: Inet6Address? = null,
+        bindPort: Int = config.directPort,
     ): Socket {
         val resolved = resolveCoordinatorAddresses(
             config, physicalNetwork,
@@ -3121,7 +3158,7 @@ class TcpPeerVpnService : VpnService() {
                     // listener and simultaneous-open sockets share :7444 while their
                     // remote tuples remain distinct.
                     socket.bindNetwork(physicalNetwork)
-                    socket.bind(InetSocketAddress(wildcard, config.directPort))
+                    socket.bind(InetSocketAddress(wildcard, bindPort))
                     requireProtectedOrBound(socket, physicalNetwork, "coordinator")
                     socket.connect(InetSocketAddress(address, config.coordinatorPort), 10_000)
                     socket.tcpNoDelay = false
