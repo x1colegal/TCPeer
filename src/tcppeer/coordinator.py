@@ -521,12 +521,7 @@ class Coordinator:
             reader, writer = enc_pair
             enc_auth = await read_control(reader, self.config.max_message_size)
             if enc_auth.command == "ENDPOINT-QUERY":
-                ep_fields = {"Address": observed_address, "Port": str(observed_port)}
-                if self._probe_port_v4:
-                    ep_fields["Probe-Port-IPv4"] = str(self._probe_port_v4)
-                if self._probe_port_v6:
-                    ep_fields["Probe-Port-IPv6"] = str(self._probe_port_v6)
-                await self.send(writer, "ENDPOINT-INFO", **ep_fields)
+                await self.send(writer, "ENDPOINT-INFO", Address=observed_address, Port=str(observed_port))
                 last_pong = time.monotonic()
 
                 async def read_endpoint_query() -> None:
@@ -635,10 +630,6 @@ class Coordinator:
                 "Port-Pool-IPv4": ",".join(str(p) for p in pool_v4),
                 "Port-Pool-IPv6": ",".join(str(p) for p in pool_v6),
             }
-            if self._probe_port_v4:
-                pool_fields["Probe-Port-IPv4"] = str(self._probe_port_v4)
-            if self._probe_port_v6:
-                pool_fields["Probe-Port-IPv6"] = str(self._probe_port_v6)
             LOG.info(
                 "Assigned Port-Pool for %s: IPv4=[%s] IPv6=[%s]",
                 peer_id,
@@ -972,6 +963,13 @@ class Coordinator:
                 ",".join(peer.secondary_ipv4) or "-",
                 ",".join(peer.secondary_ipv6) or "-",
             )
+        elif message.command == "GET-PROBE-PORTS":
+            probe_fields: dict[str, str] = {}
+            if self._probe_port_v4:
+                probe_fields["Probe-Port-IPv4"] = str(self._probe_port_v4)
+            if self._probe_port_v6:
+                probe_fields["Probe-Port-IPv6"] = str(self._probe_port_v6)
+            await self.send(peer.writer, "HERE'S-PROBE-PORTS", **probe_fields)
         elif message.command == "PEER-INFO" and message.get("Action") == "List-Request":
             await self._send_device_list(peer)
         elif message.command == "CLIENT-ERROR":
@@ -1319,9 +1317,9 @@ class Coordinator:
         )
         fields: dict[str, str] = {
             "Action": "List",
-            "Count": str(len(devices)),
+            "Peers": ",".join(known.peer_id for known in devices),
         }
-        for idx, known in enumerate(devices):
+        for known in devices:
             online = known.online
             registered = self.peers.get((peer.network, known.peer_id))
             listen_port = str(registered.listen_port if registered else 7444)
@@ -1336,8 +1334,7 @@ class Coordinator:
                 ipv6_val = registered.mapped_ipv6_port or (registered.observed_port if obs_ver == 6 else registered.listen_port)
                 ipv4_p = str(ipv4_val) if ipv4_val else ""
                 ipv6_p = str(ipv6_val) if ipv6_val else ""
-            prefix = f"Peer-{idx}-"
-            fields[f"{prefix}Peer-ID"] = known.peer_id
+            prefix = f"Peer-{known.peer_id}-"
             fields[f"{prefix}Device-Name"] = known.display_name or known.peer_id
             fields[f"{prefix}Online"] = "yes" if online else "no"
             fields[f"{prefix}Role"] = known.role

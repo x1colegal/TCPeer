@@ -1197,8 +1197,13 @@ class Server:
             reader, writer, observed = await _handshake_once(assigned_ctrl, assigned_ctrl)
         self._coordinator_writer = writer
         LOG.info("Authenticated to coordinator using %s + %s (control=:%d)", KEM_ALG, CIPHER_ALG, assigned_ctrl or self.config.direct_port)
-        self._coord_probe_port_v4 = int(observed.get("Probe-Port-IPv4") or 0) if (observed.get("Probe-Port-IPv4") or "").isdigit() else 0
-        self._coord_probe_port_v6 = int(observed.get("Probe-Port-IPv6") or 0) if (observed.get("Probe-Port-IPv6") or "").isdigit() else 0
+        writer.write(ControlMessage("GET-PROBE-PORTS", {}).encode())
+        await writer.drain()
+        probe_reply = await read_control(reader)
+        if probe_reply.command != "HERE'S-PROBE-PORTS":
+            raise ProtocolError(f"coordinator did not send HERE'S-PROBE-PORTS (got {probe_reply.command})")
+        self._coord_probe_port_v4 = int(probe_reply.get("Probe-Port-IPv4") or 0) if (probe_reply.get("Probe-Port-IPv4") or "").isdigit() else 0
+        self._coord_probe_port_v6 = int(probe_reply.get("Probe-Port-IPv6") or 0) if (probe_reply.get("Probe-Port-IPv6") or "").isdigit() else 0
         def _parse_pool(header: str) -> list[int]:
             return list(dict.fromkeys(
                 int(part.strip())
@@ -1476,19 +1481,17 @@ class Server:
                     writer.write(ControlMessage("PUNCH-READY", {"Peer-ID": requested_peer}).encode())
                     await writer.drain()
             elif message.command == "PEER-INFO" and message.get("Action") == "List":
-                expected_count = int(message.get("Count") or 0) if (message.get("Count") or "").isdigit() else 0
+                peer_ids = [p.strip() for p in (message.get("Peers") or "").split(",") if p.strip()]
                 device_list_peers.clear()
-                for idx in range(expected_count):
-                    prefix = f"Peer-{idx}-"
+                for peer_id in peer_ids:
+                    prefix = f"Peer-{peer_id}-"
                     dev_fields = {
                         k[len(prefix):]: v
                         for k, v in message.fields.items()
                         if k.startswith(prefix)
                     }
+                    dev_fields["Peer-ID"] = peer_id
                     dev_msg = ControlMessage("PEER-INFO", dev_fields)
-                    peer_id = dev_msg.get("Peer-ID") or ""
-                    if not peer_id:
-                        continue
                     device_list_peers.add(peer_id)
                     self._update_peer_from_directory(peer_id, dev_msg)
                     if (

@@ -2,6 +2,12 @@
 
 All notable changes to TCPeer are documented in this file.
 
+## [1.0-beta.157] - 2027-01-01
+
+### Changed
+- Added explicit `GET-PROBE-PORTS` → `HERE'S-PROBE-PORTS` request/response and removed `Probe-Port-IPv4`/`Probe-Port-IPv6` from `PORT-POOL-INFO` and `ENDPOINT-INFO` (`protocol.py`, `coordinator.py`, `server.py`, `TcpPeerVpnService.kt`).
+- Simplified `PEER-INFO` `Action: List` to use `Peers: id1,id2,...` (removing `Count`) and `Peer-<Peer-ID>-<Field>` keys (removing redundant `Peer-ID` per entry).
+
 ## [1.0-beta.156] - 2027-01-01
 
 ### Fixed

@@ -676,9 +676,14 @@ class TcpPeerVpnService : VpnService() {
         var controlOutput: java.io.OutputStream = controlPair.second
         activeCoordinatorOutput = controlOutput
         Log.i(TAG, "Authenticated to coordinator using ${PqCrypto.KEM_ALG} + ${PqCrypto.CIPHER_ALG} (control=:${assignedControlPort ?: config.directPort})")
+        writeCoordinatorControl(controlOutput, ControlMessage("GET-PROBE-PORTS"))
+        val probeReply = TcpPeerProtocol.readControl(controlInput)
+        if (probeReply.command != "HERE'S-PROBE-PORTS") {
+            throw ProtocolException("Coordinator did not send HERE'S-PROBE-PORTS (got ${probeReply.command})")
+        }
+        val coordProbePortV4 = probeReply.field("Probe-Port-IPv4")?.toIntOrNull()?.takeIf { it in 1..65535 } ?: 0
+        val coordProbePortV6 = probeReply.field("Probe-Port-IPv6")?.toIntOrNull()?.takeIf { it in 1..65535 } ?: 0
         updateConnecting("Discovering mapped TCP ports.")
-        val coordProbePortV4 = observed.field("Probe-Port-IPv4")?.toIntOrNull()?.takeIf { it in 1..65535 } ?: 0
-        val coordProbePortV6 = observed.field("Probe-Port-IPv6")?.toIntOrNull()?.takeIf { it in 1..65535 } ?: 0
         preferredPortOffsets.clear()
         activeDirectPorts[DirectFamily.IPV4] = config.directPort
         activeDirectPorts[DirectFamily.IPV6] = config.directPort
@@ -1565,10 +1570,13 @@ class TcpPeerVpnService : VpnService() {
                             }
                             "PEER-INFO" -> when (message.field("Action")) {
                                 "List" -> {
-                                    val count = message.field("Count")?.toIntOrNull() ?: 0
-                                    for (idx in 0 until count) {
-                                        val prefix = "Peer-$idx-"
-                                        val devPeerId = message.field("${prefix}Peer-ID") ?: continue
+                                    val peerIds = message.field("Peers")
+                                        ?.split(",")
+                                        ?.map { it.trim() }
+                                        ?.filter { it.isNotEmpty() }
+                                        .orEmpty()
+                                    for (devPeerId in peerIds) {
+                                        val prefix = "Peer-$devPeerId-"
                                         val coordinatorOnline = message.field("${prefix}Online") == "yes"
                                         if (!coordinatorOnline && devPeerId != targetPeerId) {
                                             val staleSocket = synchronized(meshAdoptionLock) {
@@ -2868,10 +2876,13 @@ class TcpPeerVpnService : VpnService() {
             if (message.command != "PEER-INFO") continue
             when (message.field("Action")) {
                 "List" -> {
-                    val count = message.field("Count")?.toIntOrNull() ?: 0
-                    for (idx in 0 until count) {
-                        val prefix = "Peer-$idx-"
-                        val devicePeerId = message.field("${prefix}Peer-ID") ?: continue
+                    val peerIds = message.field("Peers")
+                        ?.split(",")
+                        ?.map { it.trim() }
+                        ?.filter { it.isNotEmpty() }
+                        .orEmpty()
+                    for (devicePeerId in peerIds) {
+                        val prefix = "Peer-$devicePeerId-"
                         val coordinatorOnline = message.field("${prefix}Online") == "yes"
                         val activeSocket = synchronized(meshAdoptionLock) {
                             meshSockets[devicePeerId]?.takeUnless { it.isClosed }
