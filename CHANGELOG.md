@@ -2,6 +2,14 @@
 
 All notable changes to TCPeer are documented in this file.
 
+## [1.0-beta.156] - 2027-01-01
+
+### Fixed
+- Close the bootstrap `:7444` socket with `RST` (`_close_with_reset`) after `BYE!` / `BYE-ACK` instead of `FIN`, use the standard `15s` `BYE!` timeout, rename the bootstrap response to `NEW-CONTROL-PORT` (only `Control-Port`), rename the control-port pool response to `PORT-POOL-INFO` (omitting `Port`, `Control-Port`, and `Address`), rename the `REGISTER` acknowledgement to `REGISTER-OK`, drop redundant `Control-Port` from client `AUTH`, and encrypt all `ENDPOINT-QUERY` / `ENDPOINT-INFO` / mapping / probe channels with `X25519MLKEM768` + `AES-256-GCM` (`protocol.py`, `coordinator.py`, `server.py`, `TcpPeerVpnService.kt`).
+- Added explicit `GET-NEW-CONTROL-PORT` and `GET-PORT-POOL-INFO` requests (`coordinator.py`, `server.py`, `TcpPeerVpnService.kt`).
+- Split `PEER-INFO` into dedicated commands (`PUNCH-REQUEST`, `OVERLAY-UPDATE`, `CLIENT-ERROR`, `RENAME-DEVICE`, `RENAME-OK`, `PEER-REMOVED`), replaced `List-End` and `Action: Device` with a single `PEER-INFO` (`Action: List-Request` → one `Action: List` response containing `Count` and indexed `Peer-<i>-*` fields).
+- Registered missing `PEER-DISCONNECTED` command in `protocol.py` `COMMANDS` and updated missed `RENAME-DEVICE` senders in `server.py` and `TcpPeerVpnService.kt`.
+
 ## [1.0-beta.155] - 2027-01-01
 
 ### Added

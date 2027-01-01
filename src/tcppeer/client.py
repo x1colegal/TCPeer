@@ -431,8 +431,8 @@ class Client(Server):
         self.host_isolation.apply(assignment.ipv6_network, assignment.ipv6)
         self._configured.set()
         if self._coordinator_writer is not None and not self._coordinator_writer.is_closing():
-            self._coordinator_writer.write(ControlMessage("PEER-INFO", {
-                "Action": "Overlay-Update", "Overlay-IPv4": str(assignment.ipv4), "Overlay-IPv6": str(assignment.ipv6),
+            self._coordinator_writer.write(ControlMessage("OVERLAY-UPDATE", {
+                "Overlay-IPv4": str(assignment.ipv4), "Overlay-IPv6": str(assignment.ipv6),
             }).encode())
             await self._coordinator_writer.drain()
         LOG.info(

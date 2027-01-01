@@ -278,6 +278,11 @@ class Coordinator:
         except ValueError:
             pass
         try:
+            hello = await asyncio.wait_for(read_control(reader, self.config.max_message_size), timeout=5.0)
+            enc_pair = await self._negotiate_pq_channel(reader, writer, hello)
+            if enc_pair is None:
+                return
+            reader, writer = enc_pair
             msg = await asyncio.wait_for(read_control(reader, self.config.max_message_size), timeout=5.0)
             if msg.command == "ENDPOINT-QUERY":
                 await self.send(writer, "ENDPOINT-INFO", Address=observed_address, Port=str(observed_port))
@@ -289,6 +294,43 @@ class Coordinator:
                 await writer.wait_closed()
             except Exception:
                 pass
+
+    async def _negotiate_pq_channel(self, reader, writer, hello: ControlMessage):
+        if hello.command != "KEM-HELLO":
+            await self.send(writer, "AUTH-ERROR", Reason="X25519MLKEM768 + AES-256-GCM is required")
+            return None
+        if (hello.get("KEM-Alg") or "") != KEM_ALG or (hello.get("Cipher") or "") != CIPHER_ALG:
+            await self.send(writer, "AUTH-ERROR", Reason="unsupported KEM or cipher")
+            return None
+        network = hello.get("Network") or ""
+        peer_id = hello.get("Peer-ID") or ""
+        secret = self.config.networks.get(network)
+        if not peer_id or secret is None:
+            await self.send(writer, "AUTH-ERROR", Reason="invalid credentials")
+            return None
+        try:
+            kem_pub = decode_b64(hello.get("KEM-Pub") or "")
+            kem_ct, shared_secret = pq_encap(kem_pub)
+        except Exception:
+            await self.send(writer, "AUTH-ERROR", Reason="invalid KEM public key")
+            return None
+        k_c2s, k_s2c = derive_session_keys(shared_secret, secret, kem_pub, kem_ct)
+        await self.send(
+            writer,
+            "KEM-REPLY",
+            **{
+                "KEM-Alg": KEM_ALG,
+                "KEM-CT": encode_b64(kem_ct),
+                "Cipher": CIPHER_ALG,
+            },
+        )
+        cipher = AesGcmCipher(send_key=k_s2c, recv_key=k_c2s)
+        raw_writer = writer
+        enc_reader = EncryptedStreamReader(reader, cipher)
+        enc_writer = EncryptedStreamWriter(writer, cipher)
+        self._client_writers.discard(raw_writer)
+        self._client_writers.add(enc_writer)
+        return enc_reader, enc_writer
 
     def _probe_port_for_address(self, address: str) -> int:
         try:
@@ -454,7 +496,6 @@ class Coordinator:
 
     async def handle_client(self, reader, writer) -> None:
         peer: RegisteredPeer | None = None
-        is_bootstrap = False
         transport_socket = writer.get_extra_info("socket")
         if transport_socket is not None and hasattr(transport_socket, "setsockopt"):
             # asyncio enables TCP_NODELAY automatically. Keep Nagle enabled on
@@ -470,8 +511,16 @@ class Coordinator:
             pass
         self._client_writers.add(writer)
         try:
-            auth = await read_control(reader, self.config.max_message_size)
-            if auth.command == "ENDPOINT-QUERY":
+            hello = await read_control(reader, self.config.max_message_size)
+            enc_pair = await self._negotiate_pq_channel(reader, writer, hello)
+            if enc_pair is None:
+                return
+            network = hello.get("Network") or ""
+            peer_id = hello.get("Peer-ID") or ""
+            secret = self.config.networks[network]
+            reader, writer = enc_pair
+            enc_auth = await read_control(reader, self.config.max_message_size)
+            if enc_auth.command == "ENDPOINT-QUERY":
                 ep_fields = {"Address": observed_address, "Port": str(observed_port)}
                 if self._probe_port_v4:
                     ep_fields["Probe-Port-IPv4"] = str(self._probe_port_v4)
@@ -500,42 +549,6 @@ class Coordinator:
 
                 await self._run_with_control_liveness(writer, lambda: last_pong, read_endpoint_query(), "endpoint-query")
                 return
-            if auth.command != "KEM-HELLO":
-                await self.send(writer, "AUTH-ERROR", Reason="X25519MLKEM768 + AES-256-GCM is required")
-                return
-            if (auth.get("KEM-Alg") or "") != KEM_ALG or (auth.get("Cipher") or "") != CIPHER_ALG:
-                await self.send(writer, "AUTH-ERROR", Reason="unsupported KEM or cipher")
-                return
-            network = auth.get("Network") or ""
-            peer_id = auth.get("Peer-ID") or ""
-            secret = self.config.networks.get(network)
-            if not peer_id or secret is None:
-                await self.send(writer, "AUTH-ERROR", Reason="invalid credentials")
-                return
-            try:
-                kem_pub = decode_b64(auth.get("KEM-Pub") or "")
-                kem_ct, shared_secret = pq_encap(kem_pub)
-            except Exception:
-                await self.send(writer, "AUTH-ERROR", Reason="invalid KEM public key")
-                return
-            k_c2s, k_s2c = derive_session_keys(shared_secret, secret, kem_pub, kem_ct)
-            await self.send(
-                writer,
-                "KEM-REPLY",
-                **{
-                    "KEM-Alg": KEM_ALG,
-                    "KEM-CT": encode_b64(kem_ct),
-                    "Cipher": CIPHER_ALG,
-                },
-            )
-            cipher = AesGcmCipher(send_key=k_s2c, recv_key=k_c2s)
-            raw_reader = reader
-            raw_writer = writer
-            reader = EncryptedStreamReader(reader, cipher)
-            writer = EncryptedStreamWriter(writer, cipher)
-            self._client_writers.discard(raw_writer)
-            self._client_writers.add(writer)
-            enc_auth = await read_control(reader, self.config.max_message_size)
             if enc_auth.command != "AUTH":
                 await self.send(writer, "AUTH-ERROR", Reason="AUTH expected inside encrypted channel")
                 return
@@ -552,12 +565,7 @@ class Coordinator:
             if ctrl_ports is None:
                 ctrl_ports = {}
                 self._allocated_control_ports = ctrl_ports
-            claimed_ctrl_raw = (enc_auth.get("Control-Port") or "").strip()
-            claimed_ctrl = (
-                int(claimed_ctrl_raw)
-                if claimed_ctrl_raw.isdigit() and 10000 <= int(claimed_ctrl_raw) <= 65535
-                else 0
-            )
+            claimed_ctrl = ctrl_ports.get(key, 0)
             if claimed_ctrl == 0:
                 control_port = self._allocate_port_pool(network, peer_id, pool_size=1)[0]
                 ctrl_ports[key] = control_port
@@ -567,17 +575,18 @@ class Coordinator:
                     observed_address,
                     control_port,
                 )
-                is_bootstrap = True
                 await self.send(writer, "AUTH-OK", **{"Peer-ID": peer_id})
+                req = await asyncio.wait_for(read_control(reader, self.config.max_message_size), timeout=15.0)
+                if req.command != "GET-NEW-CONTROL-PORT":
+                    await self.send(writer, "ERROR", Reason=f"expected GET-NEW-CONTROL-PORT, got {req.command}")
+                    return
                 await self.send(
                     writer,
-                    "ENDPOINT-INFO",
-                    Address=observed_address,
-                    Port=str(observed_port),
+                    "NEW-CONTROL-PORT",
                     **{"Control-Port": str(control_port)},
                 )
                 try:
-                    bye_msg = await asyncio.wait_for(read_control(reader, self.config.max_message_size), timeout=2.0)
+                    bye_msg = await asyncio.wait_for(read_control(reader, self.config.max_message_size), timeout=15.0)
                     if bye_msg.command == "BYE!":
                         await self.send(writer, "BYE-ACK")
                 except (asyncio.TimeoutError, ConnectionError, OSError, ProtocolError, asyncio.IncompleteReadError):
@@ -611,6 +620,10 @@ class Coordinator:
                 f"{KEM_ALG}+{CIPHER_ALG}",
             )
             await self.send(writer, "AUTH-OK", **{"Peer-ID": peer_id})
+            pool_req = await asyncio.wait_for(read_control(reader, self.config.max_message_size), timeout=15.0)
+            if pool_req.command != "GET-PORT-POOL-INFO":
+                await self.send(writer, "ERROR", Reason=f"expected GET-PORT-POOL-INFO, got {pool_req.command}")
+                return
             pool_v4 = self._allocate_port_pool(network, peer_id, exclude={claimed_ctrl})
             pool_v6 = self._allocate_port_pool(network, peer_id, exclude=set(pool_v4) | {claimed_ctrl})
             pools = getattr(self, "_allocated_port_pools", None)
@@ -618,24 +631,21 @@ class Coordinator:
                 pools = {}
                 self._allocated_port_pools = pools
             pools[(network, peer_id)] = [claimed_ctrl, *pool_v4, *pool_v6]
-            ep_fields = {
-                "Address": observed_address,
-                "Port": str(observed_port),
-                "Control-Port": str(claimed_ctrl),
+            pool_fields = {
                 "Port-Pool-IPv4": ",".join(str(p) for p in pool_v4),
                 "Port-Pool-IPv6": ",".join(str(p) for p in pool_v6),
             }
             if self._probe_port_v4:
-                ep_fields["Probe-Port-IPv4"] = str(self._probe_port_v4)
+                pool_fields["Probe-Port-IPv4"] = str(self._probe_port_v4)
             if self._probe_port_v6:
-                ep_fields["Probe-Port-IPv6"] = str(self._probe_port_v6)
+                pool_fields["Probe-Port-IPv6"] = str(self._probe_port_v6)
             LOG.info(
                 "Assigned Port-Pool for %s: IPv4=[%s] IPv6=[%s]",
                 peer_id,
-                ep_fields["Port-Pool-IPv4"],
-                ep_fields["Port-Pool-IPv6"],
+                pool_fields["Port-Pool-IPv4"],
+                pool_fields["Port-Pool-IPv6"],
             )
-            await self.send(writer, "ENDPOINT-INFO", **ep_fields)
+            await self.send(writer, "PORT-POOL-INFO", **pool_fields)
             last_pong = time.monotonic()
 
             async def read_authenticated() -> None:
@@ -701,11 +711,7 @@ class Coordinator:
                             await self.send(other_peer.writer, "PEER-DISCONNECTED", **{"Peer-ID": peer.peer_id})
                         except (ConnectionError, OSError):
                             pass
-            if is_bootstrap:
-                if not writer.is_closing():
-                    writer.close()
-            else:
-                _close_with_reset(writer)
+            _close_with_reset(writer)
             try:
                 await writer.wait_closed()
             except ConnectionError:
@@ -871,7 +877,7 @@ class Coordinator:
             known.online = True
             known.last_seen = int(time.time())
             self._persist(known)
-            await self.send(peer.writer, "ENDPOINT-INFO", Address=peer.observed_address, Port=str(peer.observed_port))
+            await self.send(peer.writer, "REGISTER-OK")
             self._schedule_inbound_probes(peer)
         elif message.command.upper() == "UPDATE-UNDERLAY-IPS":
             remove_v4 = {e.strip() for e in (message.get("Remove-IPv4") or "").split(",") if e.strip()}
@@ -966,11 +972,11 @@ class Coordinator:
                 ",".join(peer.secondary_ipv4) or "-",
                 ",".join(peer.secondary_ipv6) or "-",
             )
-        elif message.command == "PEER-INFO" and message.get("Action") == "List":
+        elif message.command == "PEER-INFO" and message.get("Action") == "List-Request":
             await self._send_device_list(peer)
-        elif message.command == "PEER-INFO" and message.get("Action") == "Client-Error":
+        elif message.command == "CLIENT-ERROR":
             LOG.warning("Peer %s client error: %s", peer.peer_id, message.get("Detail") or "unspecified")
-        elif message.command == "PEER-INFO" and message.get("Action") == "Overlay-Update":
+        elif message.command == "OVERLAY-UPDATE":
             known = self.known_peers[(peer.network, peer.peer_id)]
             known.overlay_ipv4 = message.get("Overlay-IPv4") or ""
             known.overlay_ipv6 = message.get("Overlay-IPv6") or ""
@@ -989,7 +995,7 @@ class Coordinator:
                 known.overlay_ipv4 or "-",
                 known.overlay_ipv6 or "-",
             )
-        elif message.command == "PEER-INFO" and message.get("Action") == "Rename":
+        elif message.command == "RENAME-DEVICE":
             display_name = message.get("Device-Name") or ""
             if not self._valid_display_name(display_name):
                 await self.send(peer.writer, "ERROR", Reason="invalid device name")
@@ -999,7 +1005,7 @@ class Coordinator:
             known.display_name = display_name
             known.last_seen = int(time.time())
             self._persist(known)
-            await self.send(peer.writer, "PEER-INFO", Action="Rename-OK", **{"Device-Name": display_name})
+            await self.send(peer.writer, "RENAME-OK", **{"Device-Name": display_name})
             LOG.info("Peer %s renamed to %s", peer.peer_id, display_name)
         elif message.command in {"PING", "KEEPALIVE"}:
             t2_ms = int(time.time() * 1000)
@@ -1037,10 +1043,7 @@ class Coordinator:
                     )
                     return
                 if peer.peer_id not in target.ready_for:
-                    await self.send(target.writer, "PEER-INFO", **{
-                        "Peer-ID": peer.peer_id,
-                        "Action": "Punch-Request",
-                    })
+                    await self.send(target.writer, "PUNCH-REQUEST", **{"Peer-ID": peer.peer_id})
                 if peer.peer_id in target.ready_for:
                     await self._punch_go(peer, target)
         elif message.command == "PUNCH-SUCCESS":
@@ -1304,7 +1307,7 @@ class Coordinator:
             if peer_network != network:
                 continue
             try:
-                await self.send(peer.writer, "PEER-INFO", Action="Removed", **{"Peer-ID": target_id})
+                await self.send(peer.writer, "PEER-REMOVED", **{"Peer-ID": target_id})
             except ConnectionError:
                 pass
         return existed or deleted
@@ -1314,8 +1317,11 @@ class Coordinator:
             (known for known in self.known_peers.values() if known.network == peer.network),
             key=lambda known: (not known.online, (known.display_name or known.peer_id).casefold(), known.peer_id),
         )
-        snapshot: list[bytes] = []
-        for known in devices:
+        fields: dict[str, str] = {
+            "Action": "List",
+            "Count": str(len(devices)),
+        }
+        for idx, known in enumerate(devices):
             online = known.online
             registered = self.peers.get((peer.network, known.peer_id))
             listen_port = str(registered.listen_port if registered else 7444)
@@ -1330,36 +1336,21 @@ class Coordinator:
                 ipv6_val = registered.mapped_ipv6_port or (registered.observed_port if obs_ver == 6 else registered.listen_port)
                 ipv4_p = str(ipv4_val) if ipv4_val else ""
                 ipv6_p = str(ipv6_val) if ipv6_val else ""
-            snapshot.append(ControlMessage("PEER-INFO", {
-                "Action": "Device",
-                "Peer-ID": known.peer_id,
-                "Device-Name": known.display_name or known.peer_id,
-                "Online": "yes" if online else "no",
-                "Role": known.role,
-                "Platform": known.platform,
-                # Keep the last endpoint data persisted, but do not advertise
-                # stale physical addresses as usable while a peer is offline.
-                "IPv4": known.ipv4 if online else "",
-                "IPv6": known.ipv6 if online else "",
-                "IPv4-Port": ipv4_p,
-                "IPv6-Port": ipv6_p,
-                "Port": listen_port if online else "",
-                "Overlay-IPv4": known.overlay_ipv4 if online else "",
-                "Overlay-IPv6": known.overlay_ipv6 if online else "",
-                "Last-Seen": str(known.last_seen),
-            }).encode())
-        snapshot.append(ControlMessage("PEER-INFO", {"Action": "List-End"}).encode())
-
-        # Queue one immutable directory snapshot in a single event-loop turn.
-        # The previous per-device await/drain sequence allowed unrelated
-        # PING/PUNCH traffic to be inserted between Device and List-End, and a
-        # failure in one of those intervening handlers could strand the client
-        # in an unfinished list transaction.  A broken TCP connection may
-        # still deliver a prefix (TCP cannot provide message transactions),
-        # but the coordinator itself no longer emits a partial application
-        # response or interleaves another TPCP command inside it.
-        peer.writer.write(b"".join(snapshot))
-        await peer.writer.drain()
+            prefix = f"Peer-{idx}-"
+            fields[f"{prefix}Peer-ID"] = known.peer_id
+            fields[f"{prefix}Device-Name"] = known.display_name or known.peer_id
+            fields[f"{prefix}Online"] = "yes" if online else "no"
+            fields[f"{prefix}Role"] = known.role
+            fields[f"{prefix}Platform"] = known.platform
+            fields[f"{prefix}IPv4"] = known.ipv4 if online else ""
+            fields[f"{prefix}IPv6"] = known.ipv6 if online else ""
+            fields[f"{prefix}IPv4-Port"] = ipv4_p
+            fields[f"{prefix}IPv6-Port"] = ipv6_p
+            fields[f"{prefix}Port"] = listen_port if online else ""
+            fields[f"{prefix}Overlay-IPv4"] = known.overlay_ipv4 if online else ""
+            fields[f"{prefix}Overlay-IPv6"] = known.overlay_ipv6 if online else ""
+            fields[f"{prefix}Last-Seen"] = str(known.last_seen)
+        await self.send(peer.writer, "PEER-INFO", **fields)
 
     async def _punch_go(self, left: RegisteredPeer, right: RegisteredPeer) -> None:
         pair = self._pair_key(left, right)

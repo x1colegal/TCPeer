@@ -18,6 +18,7 @@ class CoordinatorLivenessTests(unittest.IsolatedAsyncioTestCase):
             keepalive_seconds=0.01,
         )
         coordinator = Coordinator(config)
+        coordinator._allocated_control_ports[("home", "phone")] = 25000
         reader = AsyncMock()
         writer = MagicMock()
         writer.drain = AsyncMock()
@@ -46,7 +47,8 @@ class CoordinatorLivenessTests(unittest.IsolatedAsyncioTestCase):
                 "Network": "home",
                 "Peer-ID": "phone",
             }),
-            ControlMessage("AUTH", {"Network": "home", "Peer-ID": "phone", "Password": "secret", "Control-Port": "25000"}),
+            ControlMessage("AUTH", {"Network": "home", "Peer-ID": "phone", "Password": "secret"}),
+            ControlMessage("GET-PORT-POOL-INFO", {}),
         ]
 
         # Drive the connection into the authenticated loop.
@@ -90,6 +92,7 @@ class CoordinatorLivenessTests(unittest.IsolatedAsyncioTestCase):
             state_db=self._state_path(),
         )
         coordinator = Coordinator(config)
+        coordinator._allocated_control_ports[("home", "phone")] = 25000
         writer = MagicMock()
         writer.drain = AsyncMock()
         peer = RegisteredPeer("home", "phone", writer, "2001:db8::10", 50000)

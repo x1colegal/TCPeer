@@ -471,6 +471,29 @@ class Server:
     def _registration_overlays(self) -> tuple[str, str]:
         return str(self._active_server_ipv4), str(self._active_server_ipv6)
 
+    async def _negotiate_pq_streams(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> tuple[EncryptedStreamReader, EncryptedStreamWriter]:
+        kem_pub, kem_sk = pq_keygen()
+        writer.write(ControlMessage("KEM-HELLO", {
+            "KEM-Alg": KEM_ALG,
+            "KEM-Pub": encode_b64(kem_pub),
+            "Cipher": CIPHER_ALG,
+            "Network": self.config.network,
+            "Peer-ID": self.config.peer_id,
+        }).encode())
+        await writer.drain()
+        kem_reply = await asyncio.wait_for(read_control(reader), timeout=5.0)
+        if kem_reply.command != "KEM-REPLY":
+            raise ProtocolError(kem_reply.get("Reason", "coordinator rejected KEM-HELLO"))
+        kem_ct = decode_b64(kem_reply.get("KEM-CT") or "")
+        shared_secret = pq_decap(kem_ct, kem_sk)
+        k_c2s, k_s2c = derive_session_keys(shared_secret, self.config.secret, kem_pub, kem_ct)
+        cipher = AesGcmCipher(send_key=k_c2s, recv_key=k_s2c)
+        return EncryptedStreamReader(reader, cipher), EncryptedStreamWriter(writer, cipher)
+
     async def _probe_mapping_behavior(
         self,
         family: socket.AddressFamily,
@@ -540,6 +563,7 @@ class Server:
                 sock.bind((local_address, local_port))
                 await asyncio.wait_for(loop.sock_connect(sock, sockaddr), timeout=3.0)
                 reader, writer = await asyncio.open_connection(sock=sock)
+                reader, writer = await self._negotiate_pq_streams(reader, writer)
                 writer.write(ControlMessage("ENDPOINT-QUERY", {}).encode())
                 await writer.drain()
                 reply = await asyncio.wait_for(read_control(reader), timeout=3.0)
@@ -1118,43 +1142,31 @@ class Server:
             claimed_control_port: int | None = None,
         ) -> tuple[EncryptedStreamReader, EncryptedStreamWriter, ControlMessage]:
             reader, writer = await self._open_coordinator_connection(bind_port=bind_port)
-            kem_pub, kem_sk = pq_keygen()
-            writer.write(ControlMessage("KEM-HELLO", {
-                "KEM-Alg": KEM_ALG,
-                "KEM-Pub": encode_b64(kem_pub),
-                "Cipher": CIPHER_ALG,
-                "Network": self.config.network,
-                "Peer-ID": self.config.peer_id,
-            }).encode())
-            await writer.drain()
-            kem_reply = await read_control(reader)
-            if kem_reply.command != "KEM-REPLY":
+            try:
+                enc_reader, enc_writer = await self._negotiate_pq_streams(reader, writer)
+            except Exception:
                 _close_with_reset(writer)
-                raise ProtocolError(kem_reply.get("Reason", "coordinator rejected KEM-HELLO"))
-            kem_ct = decode_b64(kem_reply.get("KEM-CT") or "")
-            shared_secret = pq_decap(kem_ct, kem_sk)
-            k_c2s, k_s2c = derive_session_keys(shared_secret, self.config.secret, kem_pub, kem_ct)
-            cipher = AesGcmCipher(send_key=k_c2s, recv_key=k_s2c)
-            enc_reader = EncryptedStreamReader(reader, cipher)
-            enc_writer = EncryptedStreamWriter(writer, cipher)
+                raise
             auth_fields = {
                 "Network": self.config.network,
                 "Peer-ID": self.config.peer_id,
                 "Password": self.config.secret,
             }
-            if claimed_control_port is not None:
-                auth_fields["Control-Port"] = str(claimed_control_port)
             enc_writer.write(ControlMessage("AUTH", auth_fields).encode())
             await enc_writer.drain()
             response = await read_control(enc_reader)
             if response.command != "AUTH-OK":
                 _close_with_reset(enc_writer)
                 raise ProtocolError(response.get("Reason", "authentication failed"))
-            observed_msg = await read_control(enc_reader)
-            if observed_msg.command != "ENDPOINT-INFO":
+            req_cmd = "GET-NEW-CONTROL-PORT" if claimed_control_port is None else "GET-PORT-POOL-INFO"
+            expected_cmd = "NEW-CONTROL-PORT" if claimed_control_port is None else "PORT-POOL-INFO"
+            enc_writer.write(ControlMessage(req_cmd, {}).encode())
+            await enc_writer.drain()
+            info_msg = await read_control(enc_reader)
+            if info_msg.command != expected_cmd:
                 _close_with_reset(enc_writer)
-                raise ProtocolError("coordinator did not report the observed endpoint")
-            return enc_reader, enc_writer, observed_msg
+                raise ProtocolError(f"coordinator did not send {expected_cmd} (got {info_msg.command})")
+            return enc_reader, enc_writer, info_msg
 
         reader, writer, observed = await _handshake_once(self.config.direct_port, None)
         assigned_ctrl_raw = (observed.get("Control-Port") or "").strip()
@@ -1172,13 +1184,12 @@ class Server:
             try:
                 writer.write(ControlMessage("BYE!", {}).encode())
                 await writer.drain()
-                ack = await asyncio.wait_for(read_control(reader), timeout=2.0)
+                ack = await asyncio.wait_for(read_control(reader), timeout=15.0)
                 if ack.command == "BYE-ACK":
                     LOG.debug("Received BYE-ACK on bootstrap socket :%d", self.config.direct_port)
             except (asyncio.TimeoutError, ConnectionError, OSError, ProtocolError, asyncio.IncompleteReadError):
                 pass
-            if not writer.is_closing():
-                writer.close()
+            _close_with_reset(writer)
             try:
                 await writer.wait_closed()
             except (ConnectionError, OSError):
@@ -1208,15 +1219,12 @@ class Server:
             self._assigned_port_pool_v6,
             self.config.direct_port,
         )
-        observed_address = observed.get("Address") or ""
-        try:
-            observed_version = ipaddress.ip_address(observed_address).version
-        except ValueError:
-            observed_version = 0
+        coord_sock = writer.get_extra_info("socket")
+        observed_version = 6 if (coord_sock is not None and coord_sock.family == socket.AF_INET6) else 4
         self._ipv4_port_pool = []
         self._ipv6_port_pool = []
         if observed_version == 4:
-            self._registered_ipv4 = observed_address
+            self._registered_ipv4 = None
             v4_results = await asyncio.gather(*(
                 self._query_observed_endpoint(socket.AF_INET, bind_port=p, max_attempts=3)
                 for p in self._assigned_port_pool_v4
@@ -1227,9 +1235,9 @@ class Server:
                         self._registered_ipv4, self._registered_port_ipv4 = obs
                     self._ipv4_port_pool.append((port, obs[1]))
             if not self._ipv4_port_pool:
-                self._registered_port_ipv4 = int(observed.get("Port") or self._assigned_port_pool_v4[0])
+                self._registered_port_ipv4 = self._assigned_port_pool_v4[0]
         if observed_version == 6:
-            self._registered_ipv6 = observed_address
+            self._registered_ipv6 = None
             v6_results = await asyncio.gather(*(
                 self._query_observed_endpoint(socket.AF_INET6, bind_port=p, max_attempts=3)
                 for p in self._assigned_port_pool_v6
@@ -1240,7 +1248,7 @@ class Server:
                         self._registered_ipv6, self._registered_port_ipv6 = obs6
                     self._ipv6_port_pool.append((port, obs6[1]))
             if not self._ipv6_port_pool:
-                self._registered_port_ipv6 = int(observed.get("Port") or self._assigned_port_pool_v6[0])
+                self._registered_port_ipv6 = self._assigned_port_pool_v6[0]
             v4_results = await asyncio.gather(
                 self._query_observed_endpoint(socket.AF_INET, bind_port=self._assigned_port_pool_v4[0], max_attempts=15),
                 *(
@@ -1304,7 +1312,7 @@ class Server:
                 device_list_peers.clear()
                 device_list_in_progress = True
                 writer.write(ControlMessage("PEER-INFO", {
-                    "Action": "List",
+                    "Action": "List-Request",
                 }).encode())
                 await writer.drain()
 
@@ -1462,49 +1470,59 @@ class Server:
                 self._tasks.add(task)
                 task.add_done_callback(self._tasks.discard)
                 task.add_done_callback(lambda done, pid=peer_id: self._clear_direct_connect_task(pid, done))
-            elif message.command == "PEER-INFO" and message.get("Action") == "Punch-Request":
+            elif message.command == "PUNCH-REQUEST":
                 requested_peer = message.get("Peer-ID")
                 if requested_peer:
                     writer.write(ControlMessage("PUNCH-READY", {"Peer-ID": requested_peer}).encode())
                     await writer.drain()
-            elif message.command == "PEER-INFO" and message.get("Action") == "Device":
-                peer_id = message.get("Peer-ID") or ""
-                if peer_id:
+            elif message.command == "PEER-INFO" and message.get("Action") == "List":
+                expected_count = int(message.get("Count") or 0) if (message.get("Count") or "").isdigit() else 0
+                device_list_peers.clear()
+                for idx in range(expected_count):
+                    prefix = f"Peer-{idx}-"
+                    dev_fields = {
+                        k[len(prefix):]: v
+                        for k, v in message.fields.items()
+                        if k.startswith(prefix)
+                    }
+                    dev_msg = ControlMessage("PEER-INFO", dev_fields)
+                    peer_id = dev_msg.get("Peer-ID") or ""
+                    if not peer_id:
+                        continue
                     device_list_peers.add(peer_id)
-                    self._update_peer_from_directory(peer_id, message)
+                    self._update_peer_from_directory(peer_id, dev_msg)
                     if (
                         peer_id != self.config.peer_id
-                        and message.get("Online") == "yes"
-                        and message.get("Role") == "Exit-Node"
+                        and dev_msg.get("Online") == "yes"
+                        and dev_msg.get("Role") == "Exit-Node"
                         and not self._is_client_node()
                     ):
                         await self._resolve_exit_node_ip_conflict(
                             peer_id,
-                            message.get("Overlay-IPv4") or "",
-                            message.get("Overlay-IPv6") or "",
+                            dev_msg.get("Overlay-IPv4") or "",
+                            dev_msg.get("Overlay-IPv6") or "",
                         )
                     if (
                         peer_id != self.config.peer_id
-                        and message.get("Online") == "yes"
+                        and dev_msg.get("Online") == "yes"
                         and peer_id not in self.direct_writers
                         and self._direct_connect_tasks.get(peer_id) is None
                     ):
                         writer.write(ControlMessage("PUNCH-READY", {"Peer-ID": peer_id}).encode())
                         await writer.drain()
-            elif message.command == "PEER-INFO" and message.get("Action") == "Removed":
-                peer_id = message.get("Peer-ID") or ""
-                if peer_id and peer_id != self.config.peer_id:
-                    self._remove_deleted_peer(peer_id)
-            elif message.command == "PEER-INFO" and message.get("Action") == "List-End":
                 removed_any = False
                 for row in self.store.list_table("peers"):
-                    peer_id = row["peer_id"]
-                    if peer_id != self.config.peer_id and peer_id not in device_list_peers:
-                        self._remove_deleted_peer(peer_id, reload_index=False)
+                    pid = row["peer_id"]
+                    if pid != self.config.peer_id and pid not in device_list_peers:
+                        self._remove_deleted_peer(pid, reload_index=False)
                         removed_any = True
                 if removed_any:
                     self._load_overlay_peer_index()
                 device_list_in_progress = False
+            elif message.command == "PEER-REMOVED":
+                peer_id = message.get("Peer-ID") or ""
+                if peer_id and peer_id != self.config.peer_id:
+                    self._remove_deleted_peer(peer_id)
             elif message.command == "ERROR":
                 LOG.warning("Coordinator error: %s", message.get("Reason", "unspecified error"))
             elif message.command == "BYE!":
@@ -1591,8 +1609,7 @@ class Server:
         )
         writer = self._coordinator_writer
         if writer is not None and not writer.is_closing():
-            writer.write(ControlMessage("PEER-INFO", {
-                "Action": "Overlay-Update",
+            writer.write(ControlMessage("OVERLAY-UPDATE", {
                 "Overlay-IPv4": str(assignment.ipv4),
                 "Overlay-IPv6": str(assignment.ipv6),
             }).encode())
@@ -1779,6 +1796,7 @@ class Server:
                     transport_socket = writer.get_extra_info("socket")
                     if transport_socket is not None:
                         transport_socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 0)
+                    reader, writer = await self._negotiate_pq_streams(reader, writer)
                     writer.write(ControlMessage("ENDPOINT-QUERY", {}).encode())
                     await writer.drain()
                     response = await asyncio.wait_for(read_control(reader), timeout=5)
@@ -2960,8 +2978,8 @@ class Server:
                 self.store.set_metadata("device_name", display_name)
                 coordinator = self._coordinator_writer
                 if coordinator is not None and not coordinator.is_closing():
-                    coordinator.write(ControlMessage("PEER-INFO", {
-                        "Action": "Rename", "Device-Name": display_name,
+                    coordinator.write(ControlMessage("RENAME-DEVICE", {
+                        "Device-Name": display_name,
                     }).encode())
                     await coordinator.drain()
                 writer.write(f"OK renamed to {display_name}\n".encode("ascii"))
@@ -3757,8 +3775,7 @@ class Server:
         writer = self._coordinator_writer
         if writer is None or writer.is_closing():
             return
-        writer.write(ControlMessage("PEER-INFO", {
-            "Action": "Overlay-Update",
+        writer.write(ControlMessage("OVERLAY-UPDATE", {
             "Overlay-IPv4": str(self._active_server_ipv4),
             "Overlay-IPv6": str(self._active_server_ipv6),
         }).encode())

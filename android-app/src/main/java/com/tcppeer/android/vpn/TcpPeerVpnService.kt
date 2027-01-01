@@ -133,6 +133,7 @@ class TcpPeerVpnService : VpnService() {
     private val inFlightSockets: MutableSet<Socket> =
         Collections.newSetFromMap(ConcurrentHashMap<Socket, Boolean>())
     private val endpointMappingSockets = ConcurrentHashMap<Pair<DirectFamily, Int>, Socket>()
+    private val endpointMappingStreams = ConcurrentHashMap<Socket, Pair<java.io.InputStream, java.io.OutputStream>>()
     private val nextTppPingId = AtomicLong(System.nanoTime())
     private val coordClockSamples = ArrayDeque<Pair<Long, Long>>()
     @Volatile private var coordClockOffsetMs: Long? = null
@@ -352,8 +353,8 @@ class TcpPeerVpnService : VpnService() {
         serviceScope.launch {
             runCatching {
                 activeCoordinatorOutput?.takeIf { coordinatorSocket?.takeUnless { s -> s.isClosed } != null }?.let { output ->
-                    writeCoordinatorControl(output, ControlMessage("PEER-INFO", linkedMapOf(
-                        "Action" to "Rename", "Device-Name" to displayName,
+                    writeCoordinatorControl(output, ControlMessage("RENAME-DEVICE", linkedMapOf(
+                        "Device-Name" to displayName,
                     )))
                 }
             }.onFailure { Log.w(TAG, "Could not rename this device while connected", it) }
@@ -529,8 +530,7 @@ class TcpPeerVpnService : VpnService() {
             .take(300)
         runCatching {
             activeCoordinatorOutput?.takeIf { coordinatorSocket?.takeUnless { s -> s.isClosed } != null }?.let { output ->
-                writeCoordinatorControl(output, ControlMessage("PEER-INFO", linkedMapOf(
-                    "Action" to "Client-Error",
+                writeCoordinatorControl(output, ControlMessage("CLIENT-ERROR", linkedMapOf(
                     "Detail" to detail,
                 )))
             }
@@ -628,47 +628,26 @@ class TcpPeerVpnService : VpnService() {
                 generation,
                 openCoordinator(config, localIpv6.isNotEmpty(), physicalNetwork, localIpv6.firstOrNull(), bindPort),
             )
-            var inp: java.io.InputStream = sock.getInputStream()
-            var out: java.io.OutputStream = sock.getOutputStream()
-            activeCoordinatorOutput = out
-            val kemKeyPair = PqCrypto.keygen()
-            writeCoordinatorControl(out, ControlMessage("KEM-HELLO", linkedMapOf(
-                "KEM-Alg" to PqCrypto.KEM_ALG,
-                "KEM-Pub" to PqCrypto.encodeB64(kemKeyPair.pk),
-                "Cipher" to PqCrypto.CIPHER_ALG,
-                "Network" to config.network,
-                "Peer-ID" to config.peerId,
-            )))
-            val kemReply = TcpPeerProtocol.readControl(inp)
-            if (kemReply.command != "KEM-REPLY") {
-                closeQuietly(sock)
-                throw ProtocolException(kemReply.field("Reason") ?: "Coordinator rejected KEM-HELLO")
-            }
-            val kemCt = PqCrypto.decodeB64(kemReply.field("KEM-CT").orEmpty())
-            val sharedSecret = PqCrypto.decap(kemCt, kemKeyPair.sk)
-            val sessionKeys = PqCrypto.deriveSessionKeys(sharedSecret, config.secret, kemKeyPair.pk, kemCt)
-            val cipher = AesGcmCipher(sendKey = sessionKeys.c2s, recvKey = sessionKeys.s2c)
-            inp = EncryptedInputStream(inp, cipher)
-            out = EncryptedOutputStream(out, cipher)
+            val (inp, out) = negotiatePqStreams(sock, config)
             activeCoordinatorOutput = out
             val authFields = linkedMapOf(
                 "Network" to config.network,
                 "Peer-ID" to config.peerId,
                 "Password" to config.secret,
             )
-            if (claimedControlPort != null) {
-                authFields["Control-Port"] = claimedControlPort.toString()
-            }
             writeCoordinatorControl(out, ControlMessage("AUTH", authFields))
             val authentication = TcpPeerProtocol.readControl(inp)
             if (authentication.command != "AUTH-OK") {
                 closeQuietly(sock)
                 throw ProtocolException(authentication.field("Reason") ?: "Coordinator authentication failed")
             }
+            val reqCmd = if (claimedControlPort == null) "GET-NEW-CONTROL-PORT" else "GET-PORT-POOL-INFO"
+            val expectedCmd = if (claimedControlPort == null) "NEW-CONTROL-PORT" else "PORT-POOL-INFO"
+            writeCoordinatorControl(out, ControlMessage(reqCmd))
             val info = TcpPeerProtocol.readControl(inp)
-            if (info.command != "ENDPOINT-INFO") {
+            if (info.command != expectedCmd) {
                 closeQuietly(sock)
-                throw ProtocolException("Coordinator did not report the TCP mapping")
+                throw ProtocolException("Coordinator did not send $expectedCmd (got ${info.command})")
             }
             return Triple(sock, inp to out, info)
         }
@@ -680,7 +659,7 @@ class TcpPeerVpnService : VpnService() {
         if (assignedControlPort != null) {
             Log.i(TAG, "Sending BYE! on bootstrap coordinator socket :${config.directPort} and migrating control to :$assignedControlPort")
             runCatching {
-                coordinator.soTimeout = 2_000
+                coordinator.soTimeout = 15_000
                 writeCoordinatorControl(controlPair.second, ControlMessage("BYE!"))
                 val ack = TcpPeerProtocol.readControl(controlPair.first)
                 if (ack.command == "BYE-ACK") {
@@ -703,15 +682,6 @@ class TcpPeerVpnService : VpnService() {
         preferredPortOffsets.clear()
         activeDirectPorts[DirectFamily.IPV4] = config.directPort
         activeDirectPorts[DirectFamily.IPV6] = config.directPort
-        val coordinatorFamily = if (coordinator.inetAddress is Inet6Address) {
-            DirectFamily.IPV6
-        } else {
-            DirectFamily.IPV4
-        }
-        val observedEndpoint = PublicEndpoint(
-            normalizeEndpointAddress(observed.field("Address").orEmpty()),
-            observed.field("Port")?.toIntOrNull() ?: config.directPort,
-        )
         fun parsePool(header: String): List<Int> = observed.field(header)
             ?.split(",")
             ?.mapNotNull { it.trim().toIntOrNull()?.takeIf { p -> p in 1..65535 } }
@@ -1022,11 +992,11 @@ class TcpPeerVpnService : VpnService() {
 
         fun registerCurrentEndpoints() {
             writeCoordinatorControl(controlOutput, buildRegisterMessage())
-            readExpectedControl(controlInput, controlOutput, "ENDPOINT-INFO", "registration")
+            readExpectedControl(controlInput, controlOutput, "REGISTER-OK", "registration")
         }
 
         registerCurrentEndpoints()
-        writeCoordinatorControl(controlOutput, ControlMessage("PEER-INFO", mapOf("Action" to "List")))
+        writeCoordinatorControl(controlOutput, ControlMessage("PEER-INFO", mapOf("Action" to "List-Request")))
         readDeviceList(controlInput)
         val targetPeerId = config.targetPeerId
         var family: DirectFamily
@@ -1236,8 +1206,7 @@ class TcpPeerVpnService : VpnService() {
 
         Log.i(TAG, "Sending Overlay-Update to coordinator")
 
-        writeCoordinatorControl(controlOutput, ControlMessage("PEER-INFO", linkedMapOf(
-            "Action" to "Overlay-Update",
+        writeCoordinatorControl(controlOutput, ControlMessage("OVERLAY-UPDATE", linkedMapOf(
             "Overlay-IPv4" to (addresses.ipv4.hostAddress ?: ""),
             "Overlay-IPv6" to (addresses.ipv6.hostAddress ?: ""),
         )))
@@ -1348,8 +1317,8 @@ class TcpPeerVpnService : VpnService() {
                                         socket.soTimeout = 0
                                         coroutineScope {
                                             val readerJob = launch(Dispatchers.IO) {
-                                                val input = socket.getInputStream()
-                                                val output = socket.getOutputStream()
+                                                val (input, output) = endpointMappingStreams[socket]
+                                                    ?: (socket.getInputStream() to socket.getOutputStream())
                                                 while (isActive) {
                                                     val msg = TcpPeerProtocol.readControl(input)
                                                     when (msg.command) {
@@ -1376,7 +1345,7 @@ class TcpPeerVpnService : VpnService() {
                                                 }
                                             }
                                             val pingJob = launch(Dispatchers.IO) {
-                                                val output = socket.getOutputStream()
+                                                val output = endpointMappingStreams[socket]?.second ?: socket.getOutputStream()
                                                 while (isActive) {
                                                     delay(15_000)
                                                     val sentAt = android.os.SystemClock.elapsedRealtime()
@@ -1499,7 +1468,7 @@ class TcpPeerVpnService : VpnService() {
                         try {
                             writeCoordinatorControl(
                                 controlOutput,
-                                ControlMessage("PEER-INFO", mapOf("Action" to "List")),
+                                ControlMessage("PEER-INFO", mapOf("Action" to "List-Request")),
                             )
                         } catch (_: Throwable) {
                             break
@@ -1509,68 +1478,151 @@ class TcpPeerVpnService : VpnService() {
                 }
             }
             val coordinatorControlJob = launch(Dispatchers.IO) {
+                var expectedListCount = -1
+                var receivedListCount = 0
+                fun finalizeDeviceList() {
+                    val snapshot = synchronized(devices) { devices.values.toList() }
+                    val targetEntry = snapshot.firstOrNull { it.peerId == targetPeerId }
+                    val directDead = synchronized(meshAdoptionLock) {
+                        val s = directSocket
+                        (s == null || s.isClosed) &&
+                            meshSockets[targetPeerId]?.takeUnless { it.isClosed } == null
+                    }
+                    val lostPrimaryDirect = directDead &&
+                        (targetEntry == null || targetEntry.transport == "-" || targetEntry.connectedUsing == "-")
+                    val coordinatorAlive = isCoordinatorAlive()
+                    val transitionedToNoDirect = lostPrimaryDirect && coordinatorAlive &&
+                        (TcpPeerRuntime.state.value.status == ConnectionStatus.TCP4_DIRECT ||
+                            TcpPeerRuntime.state.value.status == ConnectionStatus.TCP6_DIRECT)
+                    TcpPeerRuntime.update { state ->
+                        if (transitionedToNoDirect) {
+                            state.copy(
+                                status = ConnectionStatus.NO_DIRECT_CONNECTION,
+                                endpoint = "-",
+                                overlayIpv4 = "-",
+                                overlayIpv6 = "-",
+                                detail = "The direct connection was lost. Reconnecting.",
+                                connectedAtMillis = null,
+                                devices = snapshot.sortedWith(
+                                    compareByDescending<NetworkDevice> { it.online }
+                                        .thenBy { it.displayName.lowercase() },
+                                ),
+                            )
+                        } else {
+                            state.copy(
+                                devices = snapshot.sortedWith(
+                                    compareByDescending<NetworkDevice> { it.online }
+                                        .thenBy { it.displayName.lowercase() },
+                                ),
+                            )
+                        }
+                    }
+                    if (transitionedToNoDirect) {
+                        closeTunnelOnly()
+                        val staleMesh = synchronized(meshAdoptionLock) {
+                            meshSocketKeys.remove(targetPeerId)
+                            meshEndpoints.remove(targetPeerId)
+                            meshCommitted.remove(targetPeerId)
+                            meshSockets.remove(targetPeerId)
+                        }
+                        peerOutputs.remove(targetPeerId)
+                        staleMesh?.let(::closeQuietly)
+                        closeQuietly(directSocket)
+                        directSocket = null
+                        updateNotification(ConnectionStatus.NO_DIRECT_CONNECTION)
+                        val sent = runCatching {
+                            writeCoordinatorControl(
+                                controlOutput,
+                                ControlMessage("PUNCH-READY", mapOf("Peer-ID" to targetPeerId)),
+                            )
+                        }.isSuccess
+                        if (!sent) {
+                            closeQuietly(coordinatorSocket)
+                            activePrimaryTunToPeer?.cancel()
+                        }
+                    }
+                    listInProgress.set(false)
+                    listRequestedAt.set(0L)
+                    expectedListCount = -1
+                    receivedListCount = 0
+                }
                 while (true) {
                     try {
                         coordinator.soTimeout = DEVICE_REFRESH_INTERVAL_MS.toInt()
                         val message = TcpPeerProtocol.readControl(controlInput)
 
                         when (message.command) {
-                            "PEER-INFO" -> when (message.field("Action")) {
-                                "Device" -> {
-                                    val devicePeerId = message.field("Peer-ID") ?: "unknown"
-                                    val coordinatorOnline = message.field("Online") == "yes"
-                                    if (!coordinatorOnline && devicePeerId != targetPeerId) {
-                                        val staleSocket = synchronized(meshAdoptionLock) {
-                                            meshSocketKeys.remove(devicePeerId)
-                                            meshEndpoints.remove(devicePeerId)
-                                            meshCommitted.remove(devicePeerId)
-                                            meshSockets.remove(devicePeerId)
-                                        }
-                                        staleSocket?.let {
-                                            peerOutputs.remove(devicePeerId)
-                                            closeQuietly(it)
-                                        }
-                                    }
-                                    val activeSocket = synchronized(meshAdoptionLock) {
-                                        val current = meshSockets[devicePeerId]
-                                        if (current != null && current.isClosed) {
-                                            if (meshSockets.remove(devicePeerId, current)) {
-                                                meshSocketKeys.remove(devicePeerId)
-                                                meshEndpoints.remove(devicePeerId)
-                                                meshCommitted.remove(devicePeerId)
-                                            }
-                                            peerOutputs.remove(devicePeerId)
-                                            null
-                                        } else {
-                                            current
-                                        }
-                                    }
-                                    val activeEndpoint = if (activeSocket != null) {
-                                        meshEndpoints[devicePeerId] ?: formatSocketEndpoint(activeSocket)
-                                    } else {
-                                        "-"
-                                    }
-                                    val devIpv4Port = message.field("IPv4-Port")?.toIntOrNull() ?: message.field("Mapped-IPv4-Port")?.toIntOrNull()
-                                    val devIpv6Port = message.field("IPv6-Port")?.toIntOrNull() ?: message.field("Mapped-IPv6-Port")?.toIntOrNull() ?: message.field("Port")?.toIntOrNull()
-                                    val device = NetworkDevice(
-                                        peerId = devicePeerId,
-                                        displayName = message.field("Device-Name")
-                                            ?: message.field("Peer-ID") ?: "Unknown device",
-                                        online = coordinatorOnline || activeSocket != null,
-                                        role = message.field("Role") ?: "Client",
-                                        platform = message.field("Platform") ?: "Unknown",
-                                        transport = activeSocket?.let(::socketFamily) ?: "-",
-                                        ipv4 = message.field("IPv4").orEmpty().ifBlank { "-" },
-                                        ipv6 = message.field("IPv6").orEmpty().ifBlank { "-" },
-                                        overlayIpv4 = message.field("Overlay-IPv4").orEmpty().ifBlank { "-" },
-                                        overlayIpv6 = message.field("Overlay-IPv6").orEmpty().ifBlank { "-" },
-                                        connectedUsing = activeEndpoint,
-                                        port = message.field("Port")?.toIntOrNull() ?: 7444,
-                                        ipv4Port = devIpv4Port,
-                                        ipv6Port = devIpv6Port,
+                            "PUNCH-REQUEST" -> {
+                                val requestedPeer = message.field("Peer-ID") ?: targetPeerId
+                                if (!meshSockets.containsKey(requestedPeer)) {
+                                    writeCoordinatorControl(
+                                        controlOutput,
+                                        ControlMessage("PUNCH-READY", mapOf("Peer-ID" to requestedPeer)),
                                     )
-                                    synchronized(devices) { devices[devicePeerId] = device }
-                                    device.also { device ->
+                                } else {
+                                    Log.i(TAG, "Ignoring PUNCH-REQUEST for already-connected peer_id=$requestedPeer")
+                                }
+                            }
+                            "PEER-INFO" -> when (message.field("Action")) {
+                                "List" -> {
+                                    val count = message.field("Count")?.toIntOrNull() ?: 0
+                                    for (idx in 0 until count) {
+                                        val prefix = "Peer-$idx-"
+                                        val devPeerId = message.field("${prefix}Peer-ID") ?: continue
+                                        val coordinatorOnline = message.field("${prefix}Online") == "yes"
+                                        if (!coordinatorOnline && devPeerId != targetPeerId) {
+                                            val staleSocket = synchronized(meshAdoptionLock) {
+                                                meshSocketKeys.remove(devPeerId)
+                                                meshEndpoints.remove(devPeerId)
+                                                meshCommitted.remove(devPeerId)
+                                                meshSockets.remove(devPeerId)
+                                            }
+                                            staleSocket?.let {
+                                                peerOutputs.remove(devPeerId)
+                                                closeQuietly(it)
+                                            }
+                                        }
+                                        val activeSocket = synchronized(meshAdoptionLock) {
+                                            val current = meshSockets[devPeerId]
+                                            if (current != null && current.isClosed) {
+                                                if (meshSockets.remove(devPeerId, current)) {
+                                                    meshSocketKeys.remove(devPeerId)
+                                                    meshEndpoints.remove(devPeerId)
+                                                    meshCommitted.remove(devPeerId)
+                                                }
+                                                peerOutputs.remove(devPeerId)
+                                                null
+                                            } else {
+                                                current
+                                            }
+                                        }
+                                        val activeEndpoint = if (activeSocket != null) {
+                                            meshEndpoints[devPeerId] ?: formatSocketEndpoint(activeSocket)
+                                        } else {
+                                            "-"
+                                        }
+                                        val devIpv4Port = message.field("${prefix}IPv4-Port")?.toIntOrNull()
+                                            ?: message.field("${prefix}Mapped-IPv4-Port")?.toIntOrNull()
+                                        val devIpv6Port = message.field("${prefix}IPv6-Port")?.toIntOrNull()
+                                            ?: message.field("${prefix}Mapped-IPv6-Port")?.toIntOrNull()
+                                            ?: message.field("${prefix}Port")?.toIntOrNull()
+                                        val device = NetworkDevice(
+                                            peerId = devPeerId,
+                                            displayName = message.field("${prefix}Device-Name") ?: devPeerId,
+                                            online = coordinatorOnline || activeSocket != null,
+                                            role = message.field("${prefix}Role") ?: "Client",
+                                            platform = message.field("${prefix}Platform") ?: "Unknown",
+                                            transport = activeSocket?.let(::socketFamily) ?: "-",
+                                            ipv4 = message.field("${prefix}IPv4").orEmpty().ifBlank { "-" },
+                                            ipv6 = message.field("${prefix}IPv6").orEmpty().ifBlank { "-" },
+                                            overlayIpv4 = message.field("${prefix}Overlay-IPv4").orEmpty().ifBlank { "-" },
+                                            overlayIpv6 = message.field("${prefix}Overlay-IPv6").orEmpty().ifBlank { "-" },
+                                            connectedUsing = activeEndpoint,
+                                            port = message.field("${prefix}Port")?.toIntOrNull() ?: 7444,
+                                            ipv4Port = devIpv4Port,
+                                            ipv6Port = devIpv6Port,
+                                        )
+                                        synchronized(devices) { devices[devPeerId] = device }
                                         if (
                                             device.online &&
                                             device.peerId != config.peerId &&
@@ -1585,71 +1637,7 @@ class TcpPeerVpnService : VpnService() {
                                             )
                                         }
                                     }
-                                }
-
-                                "List-End" -> {
-                                    val snapshot = synchronized(devices) { devices.values.toList() }
-                                    val targetEntry = snapshot.firstOrNull { it.peerId == targetPeerId }
-                                    val directDead = synchronized(meshAdoptionLock) {
-                                        val s = directSocket
-                                        (s == null || s.isClosed) &&
-                                            meshSockets[targetPeerId]?.takeUnless { it.isClosed } == null
-                                    }
-                                    val lostPrimaryDirect = directDead &&
-                                        (targetEntry == null || targetEntry.transport == "-" || targetEntry.connectedUsing == "-")
-                                    val coordinatorAlive = isCoordinatorAlive()
-                                    val transitionedToNoDirect = lostPrimaryDirect && coordinatorAlive &&
-                                        (TcpPeerRuntime.state.value.status == ConnectionStatus.TCP4_DIRECT ||
-                                            TcpPeerRuntime.state.value.status == ConnectionStatus.TCP6_DIRECT)
-                                    TcpPeerRuntime.update { state ->
-                                        if (transitionedToNoDirect) {
-                                            state.copy(
-                                                status = ConnectionStatus.NO_DIRECT_CONNECTION,
-                                                endpoint = "-",
-                                                overlayIpv4 = "-",
-                                                overlayIpv6 = "-",
-                                                detail = "The direct connection was lost. Reconnecting.",
-                                                connectedAtMillis = null,
-                                                devices = snapshot.sortedWith(
-                                                    compareByDescending<NetworkDevice> { it.online }
-                                                        .thenBy { it.displayName.lowercase() },
-                                                ),
-                                            )
-                                        } else {
-                                            state.copy(
-                                                devices = snapshot.sortedWith(
-                                                    compareByDescending<NetworkDevice> { it.online }
-                                                        .thenBy { it.displayName.lowercase() },
-                                                ),
-                                            )
-                                        }
-                                    }
-                                    if (transitionedToNoDirect) {
-                                        closeTunnelOnly()
-                                        val staleMesh = synchronized(meshAdoptionLock) {
-                                            meshSocketKeys.remove(targetPeerId)
-                                            meshEndpoints.remove(targetPeerId)
-                                            meshCommitted.remove(targetPeerId)
-                                            meshSockets.remove(targetPeerId)
-                                        }
-                                        peerOutputs.remove(targetPeerId)
-                                        staleMesh?.let(::closeQuietly)
-                                        closeQuietly(directSocket)
-                                        directSocket = null
-                                        updateNotification(ConnectionStatus.NO_DIRECT_CONNECTION)
-                                        val sent = runCatching {
-                                            writeCoordinatorControl(
-                                                controlOutput,
-                                                ControlMessage("PUNCH-READY", mapOf("Peer-ID" to targetPeerId)),
-                                            )
-                                        }.isSuccess
-                                        if (!sent) {
-                                            closeQuietly(coordinatorSocket)
-                                            activePrimaryTunToPeer?.cancel()
-                                        }
-                                    }
-                                    listInProgress.set(false)
-                                    listRequestedAt.set(0L)
+                                    finalizeDeviceList()
                                 }
 
                                 "Punch-Request" -> {
@@ -2773,7 +2761,7 @@ class TcpPeerVpnService : VpnService() {
             when (val message = TcpPeerProtocol.readControl(input)) {
                 is ControlMessage -> when (message.command) {
                     "PUNCH-GO" -> if (message.field("Peer-ID") == targetPeerId) return message
-                    "PEER-INFO" -> if (message.field("Action") == "Punch-Request") {
+                    "PUNCH-REQUEST" -> {
                         val requestedPeer = message.field("Peer-ID")
                         if (requestedPeer == targetPeerId) {
                             writeCoordinatorControl(output, ControlMessage("PUNCH-READY", mapOf(
@@ -2834,7 +2822,7 @@ class TcpPeerVpnService : VpnService() {
                 "AUTH-ERROR", "DISCONNECT", "ERROR" -> throw ProtocolException(
                     message.field("Reason") ?: "Coordinator rejected $phase",
                 )
-                "PEER-INFO", "PUNCH-GO", "PUNCH-FAILED", "PUNCH-SUCCESS", "CONNECTION-DIED!!", "PEER-DISCONNECTED" -> {
+                "PEER-INFO", "PUNCH-REQUEST", "PUNCH-GO", "PUNCH-FAILED", "PUNCH-SUCCESS", "CONNECTION-DIED!!", "PEER-DISCONNECTED" -> {
                     // Directory and punch notifications are asynchronous and
                     // may be queued immediately before a retrying REGISTER.
                     // The primary/mesh loops request fresh state after this
@@ -2855,6 +2843,8 @@ class TcpPeerVpnService : VpnService() {
 
     private fun readDeviceList(input: java.io.InputStream) {
         val devices = LinkedHashMap<String, NetworkDevice>()
+        var expectedCount = -1
+        var receivedCount = 0
         while (true) {
             val message = TcpPeerProtocol.readControl(input)
             if (message.command == "PONG") {
@@ -2877,42 +2867,46 @@ class TcpPeerVpnService : VpnService() {
             if (message.command == "ERROR") throw ProtocolException(message.field("Reason") ?: "Device list failed")
             if (message.command != "PEER-INFO") continue
             when (message.field("Action")) {
-                "List-End" -> {
+                "List" -> {
+                    val count = message.field("Count")?.toIntOrNull() ?: 0
+                    for (idx in 0 until count) {
+                        val prefix = "Peer-$idx-"
+                        val devicePeerId = message.field("${prefix}Peer-ID") ?: continue
+                        val coordinatorOnline = message.field("${prefix}Online") == "yes"
+                        val activeSocket = synchronized(meshAdoptionLock) {
+                            meshSockets[devicePeerId]?.takeUnless { it.isClosed }
+                        }
+                        val activeEndpoint = if (activeSocket != null) {
+                            meshEndpoints[devicePeerId] ?: formatSocketEndpoint(activeSocket)
+                        } else {
+                            "-"
+                        }
+                        val devIpv4Port = message.field("${prefix}IPv4-Port")?.toIntOrNull()
+                            ?: message.field("${prefix}Mapped-IPv4-Port")?.toIntOrNull()
+                        val devIpv6Port = message.field("${prefix}IPv6-Port")?.toIntOrNull()
+                            ?: message.field("${prefix}Mapped-IPv6-Port")?.toIntOrNull()
+                            ?: message.field("${prefix}Port")?.toIntOrNull()
+                        devices[devicePeerId] = NetworkDevice(
+                            peerId = devicePeerId,
+                            displayName = message.field("${prefix}Device-Name") ?: devicePeerId,
+                            online = coordinatorOnline || activeSocket != null,
+                            role = message.field("${prefix}Role") ?: "Client",
+                            platform = message.field("${prefix}Platform") ?: "Unknown",
+                            transport = activeSocket?.let(::socketFamily) ?: "-",
+                            ipv4 = message.field("${prefix}IPv4").orEmpty().ifBlank { "-" },
+                            ipv6 = message.field("${prefix}IPv6").orEmpty().ifBlank { "-" },
+                            overlayIpv4 = message.field("${prefix}Overlay-IPv4").orEmpty().ifBlank { "-" },
+                            overlayIpv6 = message.field("${prefix}Overlay-IPv6").orEmpty().ifBlank { "-" },
+                            connectedUsing = activeEndpoint,
+                            port = message.field("${prefix}Port")?.toIntOrNull() ?: 7444,
+                            ipv4Port = devIpv4Port,
+                            ipv6Port = devIpv6Port,
+                        )
+                    }
                     TcpPeerRuntime.update { state -> state.copy(devices = devices.values.sortedWith(
                         compareByDescending<NetworkDevice> { it.online }.thenBy { it.displayName.lowercase() },
                     )) }
                     return
-                }
-                "Device" -> {
-                    val devicePeerId = message.field("Peer-ID") ?: "unknown"
-                    val coordinatorOnline = message.field("Online") == "yes"
-                    val activeSocket = synchronized(meshAdoptionLock) {
-                        meshSockets[devicePeerId]?.takeUnless { it.isClosed }
-                    }
-                    val activeEndpoint = if (activeSocket != null) {
-                        meshEndpoints[devicePeerId] ?: formatSocketEndpoint(activeSocket)
-                    } else {
-                        "-"
-                    }
-                    val devIpv4Port = message.field("IPv4-Port")?.toIntOrNull() ?: message.field("Mapped-IPv4-Port")?.toIntOrNull()
-                    val devIpv6Port = message.field("IPv6-Port")?.toIntOrNull() ?: message.field("Mapped-IPv6-Port")?.toIntOrNull() ?: message.field("Port")?.toIntOrNull()
-                    devices[devicePeerId] = NetworkDevice(
-                        peerId = devicePeerId,
-                        displayName = message.field("Device-Name")
-                            ?: message.field("Peer-ID") ?: "Unknown device",
-                        online = coordinatorOnline || activeSocket != null,
-                        role = message.field("Role") ?: "Client",
-                        platform = message.field("Platform") ?: "Unknown",
-                        transport = activeSocket?.let(::socketFamily) ?: "-",
-                        ipv4 = message.field("IPv4").orEmpty().ifBlank { "-" },
-                        ipv6 = message.field("IPv6").orEmpty().ifBlank { "-" },
-                        overlayIpv4 = message.field("Overlay-IPv4").orEmpty().ifBlank { "-" },
-                        overlayIpv6 = message.field("Overlay-IPv6").orEmpty().ifBlank { "-" },
-                        connectedUsing = activeEndpoint,
-                        port = message.field("Port")?.toIntOrNull() ?: 7444,
-                        ipv4Port = devIpv4Port,
-                        ipv6Port = devIpv6Port,
-                    )
                 }
             }
         }
@@ -3214,8 +3208,9 @@ class TcpPeerVpnService : VpnService() {
                 requireProtectedOrBound(socket, physicalNetwork, "eim/edm probe")
                 socket.connect(InetSocketAddress(target, probePort), 3_000)
                 socket.soTimeout = 3_000
-                TcpPeerProtocol.writeControl(socket.getOutputStream(), ControlMessage("ENDPOINT-QUERY"))
-                val reply = TcpPeerProtocol.readControl(socket.getInputStream())
+                val (probeIn, probeOut) = negotiatePqStreams(socket, config)
+                TcpPeerProtocol.writeControl(probeOut, ControlMessage("ENDPOINT-QUERY"))
+                val reply = TcpPeerProtocol.readControl(probeIn)
                 val secondPublic = if (reply.command == "ENDPOINT-INFO") {
                     reply.field("Port")?.toIntOrNull()?.takeIf { it in 1..65535 }
                 } else {
@@ -3286,14 +3281,16 @@ class TcpPeerVpnService : VpnService() {
                         activeDirectPorts[family] = socket.localPort
                     }
                     socket.soTimeout = 5_000
-                    TcpPeerProtocol.writeControl(socket.getOutputStream(), ControlMessage("ENDPOINT-QUERY"))
-                    val response = TcpPeerProtocol.readControl(socket.getInputStream())
+                    val (encIn, encOut) = negotiatePqStreams(socket, config)
+                    TcpPeerProtocol.writeControl(encOut, ControlMessage("ENDPOINT-QUERY"))
+                    val response = TcpPeerProtocol.readControl(encIn)
                     if (response.command == "ENDPOINT-INFO") {
                         val endpointAddress = response.field("Address")
                         val endpointPort = response.field("Port")?.toIntOrNull()
                         if (!endpointAddress.isNullOrBlank() && endpointPort != null) {
                             socket.soTimeout = 0
                             inFlightSockets.remove(socket)
+                            endpointMappingStreams[socket] = encIn to encOut
                             endpointMappingSockets[family to socket.localPort] = socket
                             retained = true
                             Log.i(
@@ -3330,9 +3327,39 @@ class TcpPeerVpnService : VpnService() {
         return null
     }
 
+    private fun negotiatePqStreams(
+        socket: Socket,
+        config: VpnConfiguration,
+    ): Pair<java.io.InputStream, java.io.OutputStream> {
+        val rawIn = socket.getInputStream()
+        val rawOut = socket.getOutputStream()
+        val kemKeyPair = PqCrypto.keygen()
+        writeCoordinatorControl(rawOut, ControlMessage("KEM-HELLO", linkedMapOf(
+            "KEM-Alg" to PqCrypto.KEM_ALG,
+            "KEM-Pub" to PqCrypto.encodeB64(kemKeyPair.pk),
+            "Cipher" to PqCrypto.CIPHER_ALG,
+            "Network" to config.network,
+            "Peer-ID" to config.peerId,
+        )))
+        val kemReply = TcpPeerProtocol.readControl(rawIn)
+        if (kemReply.command != "KEM-REPLY") {
+            closeQuietly(socket)
+            throw ProtocolException(kemReply.field("Reason") ?: "Coordinator rejected KEM-HELLO")
+        }
+        val kemCt = PqCrypto.decodeB64(kemReply.field("KEM-CT").orEmpty())
+        val sharedSecret = PqCrypto.decap(kemCt, kemKeyPair.sk)
+        val sessionKeys = PqCrypto.deriveSessionKeys(sharedSecret, config.secret, kemKeyPair.pk, kemCt)
+        val cipher = AesGcmCipher(sendKey = sessionKeys.c2s, recvKey = sessionKeys.s2c)
+        return EncryptedInputStream(rawIn, cipher) to EncryptedOutputStream(rawOut, cipher)
+    }
+
     private fun closeEndpointMappingSockets() {
-        endpointMappingSockets.values.forEach(::closeQuietly)
+        endpointMappingSockets.values.forEach {
+            endpointMappingStreams.remove(it)
+            closeQuietly(it)
+        }
         endpointMappingSockets.clear()
+        endpointMappingStreams.clear()
     }
 
     private suspend fun openDirect(
@@ -4226,9 +4253,8 @@ class TcpPeerVpnService : VpnService() {
                                         writeCoordinatorControl(
                                             controlOutput,
                                             ControlMessage(
-                                                "PEER-INFO",
+                                                "OVERLAY-UPDATE",
                                                 linkedMapOf(
-                                                    "Action" to "Overlay-Update",
                                                     "Overlay-IPv4" to (updated.ipv4.hostAddress ?: ""),
                                                     "Overlay-IPv6" to (updated.ipv6.hostAddress ?: ""),
                                                 ),
