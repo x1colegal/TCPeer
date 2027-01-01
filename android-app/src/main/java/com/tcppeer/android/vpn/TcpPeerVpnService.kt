@@ -204,11 +204,48 @@ class TcpPeerVpnService : VpnService() {
         }
     }
 
+    private fun readKernelIpv6Flags(): Map<String, Int> {
+        val result = HashMap<String, Int>()
+        runCatching {
+            val file = java.io.File("/proc/net/if_inet6")
+            if (!file.canRead()) return@runCatching
+            file.forEachLine { line ->
+                val parts = line.trim().split(Regex("\\s+"))
+                if (parts.size != 6) return@forEachLine
+                val rawHex = parts[0]
+                val flags = parts[4].toIntOrNull(16) ?: return@forEachLine
+                if (rawHex.length == 32) {
+                    result[rawHex.lowercase()] = flags
+                }
+            }
+        }
+        return result
+    }
+
+    private fun ipv6HexKey(address: InetAddress): String? {
+        val bytes = address.address
+        if (bytes.size != 16) return null
+        val sb = StringBuilder(32)
+        for (b in bytes) {
+            val v = b.toInt() and 0xFF
+            sb.append("0123456789abcdef"[v ushr 4])
+            sb.append("0123456789abcdef"[v and 0x0F])
+        }
+        return sb.toString()
+    }
+
     private fun selectStableLinkAddresses(linkAddresses: List<android.net.LinkAddress>): List<android.net.LinkAddress> {
-        val nonTemp = linkAddresses.filter { (it.flags and 0x49) == 0 }
+        val kernelFlags = readKernelIpv6Flags()
+        fun effectiveFlags(link: android.net.LinkAddress): Int {
+            val kFlags = ipv6HexKey(link.address)?.let { kernelFlags[it] }
+            return kFlags ?: link.flags
+        }
+        // Keep stable-only filtering: exclude temporary (0x01), DAD-failed (0x08), tentative (0x40).
+        val nonTemp = linkAddresses.filter { (effectiveFlags(it) and 0x49) == 0 }
         val nonIpv6 = nonTemp.filterNot { TransportPolicy.isUsableIpv6(it.address) }
         val usableIpv6 = nonTemp.filter { TransportPolicy.isUsableIpv6(it.address) }
-        val preferredIpv6 = usableIpv6.filter { (it.flags and 0x20) == 0 }
+        // Prefer non-deprecated (no 0x20) stable IPv6; keep deprecated stable IPv6 only as fallback (v1.0-beta.121).
+        val preferredIpv6 = usableIpv6.filter { (effectiveFlags(it) and 0x20) == 0 }
         return nonIpv6 + preferredIpv6.ifEmpty { usableIpv6 }
     }
 
@@ -594,16 +631,26 @@ class TcpPeerVpnService : VpnService() {
             TransportPolicy.clatIpv4Addresses()
         var (localIpv4, localIpv6) = TransportPolicy.localAddresses(activeAddresses)
         if (localIpv6.isEmpty() && kernelAddresses != null) {
-            val kernelIpv6 = kernelAddresses.filterIsInstance<Inet6Address>().filter { addr ->
-                TransportPolicy.isUsableIpv6(addr) &&
-                    runCatching {
-                        OsTcpSocket(OsConstants.AF_INET6).use { probe ->
-                            probe.bindNetwork(physicalNetwork)
-                            probe.bind(InetSocketAddress(addr, 0))
-                        }
-                    }.onSuccess {
-                        Log.i(TAG, "Kernel-confirmed global IPv6 ${addr.hostAddress?.substringBefore('%')} on network=$physicalNetwork (LinkProperties lagged)")
-                    }.isSuccess
+            val kernelFlags = readKernelIpv6Flags()
+            val stableKernelIpv6 = kernelAddresses.filterIsInstance<Inet6Address>().filter { addr ->
+                val flags = ipv6HexKey(addr)?.let { kernelFlags[it] } ?: 0
+                // Stable-only: exclude temporary (0x01), DAD-failed (0x08), tentative (0x40).
+                (flags and 0x49) == 0 && TransportPolicy.isUsableIpv6(addr)
+            }
+            val preferredKernelIpv6 = stableKernelIpv6.filter { addr ->
+                val flags = ipv6HexKey(addr)?.let { kernelFlags[it] } ?: 0
+                (flags and 0x20) == 0
+            }
+            val candidates = preferredKernelIpv6.ifEmpty { stableKernelIpv6 }
+            val kernelIpv6 = candidates.filter { addr ->
+                runCatching {
+                    OsTcpSocket(OsConstants.AF_INET6).use { probe ->
+                        probe.bindNetwork(physicalNetwork)
+                        probe.bind(InetSocketAddress(addr, 0))
+                    }
+                }.onSuccess {
+                    Log.i(TAG, "Kernel-confirmed global IPv6 ${addr.hostAddress?.substringBefore('%')} on network=$physicalNetwork (LinkProperties lagged)")
+                }.isSuccess
             }
             if (kernelIpv6.isNotEmpty()) {
                 localIpv6 = kernelIpv6

@@ -199,11 +199,12 @@ def discover_direct_ipv6(excluded_interfaces: set[str] | None = None) -> str | N
         except ValueError:
             continue
         flags_int = int(flags, 16)
-        # Only use stable (non-temporary, non-deprecated, non-tentative/DAD-failed) IPv6.
-        if flags_int & 0x69 or not is_usable_ipv6(address):
+        # Keep stable-only filtering: exclude temporary (0x01), DAD-failed (0x08), tentative (0x40).
+        if flags_int & 0x49 or not is_usable_ipv6(address):
             continue
         if name in interfaces.values():
-            candidates.append((0, address))
+            # Prefer non-deprecated (no 0x20) stable IPv6; keep deprecated stable IPv6 only as fallback (v1.0-beta.121).
+            candidates.append((1 if (flags_int & 0x20) else 0, address))
     if candidates:
         candidates.sort(key=lambda x: x[0])
         return candidates[0][1]

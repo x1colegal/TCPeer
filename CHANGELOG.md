@@ -2,6 +2,12 @@
 
 All notable changes to TCPeer are documented in this file.
 
+## [1.0-beta.160] - 2027-01-01
+
+### Fixed
+- Read live kernel IPv6 flags from `/proc/net/if_inet6` inside `selectStableLinkAddresses()` and the `kernelAddresses` fallback (`TcpPeerVpnService.kt`) so deprecated (`0x20`) prefixes are skipped whenever a non-deprecated stable IPv6 exists (keeping stable-only filtering and the `v1.0-beta.121` fallback when only deprecated stable IPv6 is present).
+- Aligned Linux `discover_direct_ipv6()` (`server.py`) with the same stable-only + deprecated-fallback priority (`0x20` only when no non-deprecated stable IPv6 exists).
+
 ## [1.0-beta.159] - 2027-01-01
 
 ### Changed
