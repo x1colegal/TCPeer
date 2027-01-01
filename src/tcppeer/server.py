@@ -1003,6 +1003,7 @@ class Server:
         """Reconnect when a usable physical address appears or changes."""
         initial_ipv4 = self._direct_bind_ipv4
         initial_ipv6 = self._direct_bind_ipv6
+        last_ipv6_probe_at = 0.0
         while True:
             await asyncio.sleep(5)
             current_ipv4, current_ipv6 = self._discover_effective_direct_addresses(
@@ -1016,13 +1017,20 @@ class Server:
                     initial_ipv6 or "none", current_ipv6 or "none",
                 )
                 raise ConnectionError("physical direct addresses changed")
+            coord_writer = self._coordinator_writer
+            coord_sock = coord_writer.get_extra_info("socket") if coord_writer is not None else None
+            coord_on_ipv4 = coord_sock is not None and coord_sock.family == socket.AF_INET
+            now = time.monotonic()
             if (
                 current_ipv6
-                and not self._registered_ipv6
+                and (not self._registered_ipv6 or coord_on_ipv4)
                 and getattr(self, "_pending_coordinator_connection", None) is None
+                and (now - last_ipv6_probe_at) >= 30.0
             ):
+                last_ipv6_probe_at = now
                 opened = await self._open_coordinator_ipv6_connection(current_ipv6)
                 if opened is not None:
+                    self._coordinator_has_ipv6 = True
                     LOG.warning(
                         "Coordinator IPv6 connected on :%s (local=%s); switching control session to IPv6",
                         self.config.direct_port,
@@ -2074,8 +2082,13 @@ class Server:
         results = await self._resolve_coordinator_endpoints()
         # Enforce TCPeer's no-IPv4-fallback policy: whenever this host has a
         # usable local IPv6 address and the coordinator resolves to IPv6, only
-        # attempt IPv6 and never fall back to IPv4.
+        # attempt IPv6 and never fall back to IPv4 on temporary failures.
+        if not self._direct_bind_ipv6:
+            _, discovered_v6 = self._discover_effective_direct_addresses(self._direct_bind_ipv4, None)
+            if discovered_v6:
+                self._direct_bind_ipv6 = discovered_v6
         has_coord_ipv6 = any(candidate_family == socket.AF_INET6 for candidate_family, *_ in results)
+        self._coordinator_has_ipv6 = has_coord_ipv6
         if self._direct_bind_ipv6 and has_coord_ipv6:
             preferred = [socket.AF_INET6]
         else:

@@ -2,6 +2,13 @@
 
 All notable changes to TCPeer are documented in this file.
 
+## [1.0-beta.154] - 2027-01-01
+
+### Fixed
+- Enforce strict IPv6-first coordinator control policy on Android (`TcpPeerVpnService.kt`) and Linux (`server.py`):
+  - Android now checks live kernel global IPv6 addresses on the underlay interface when `LinkProperties` lags behind SLAAC/DAD before choosing the coordinator family, tracks `coordinatorHasIpv6` so IPv4-only coordinators never trigger reconnect loops, and re-resolves coordinator AAAA every 30s while control is on IPv4 to upgrade back to IPv6 as soon as AAAA + local IPv6 are available.
+  - Linux `_open_coordinator_connection()` refreshes discovered addresses before selecting families so temporary IPv6 failures never fall back to IPv4 when IPv6 is available, tracks `_coordinator_has_ipv6`, and `_address_change_loop()` probes AAAA/IPv6 every 30s while on IPv4 to upgrade without dropping IPv4 when the coordinator is IPv4-only.
+
 ## [1.0-beta.153] - 2027-01-01
 
 ### Fixed

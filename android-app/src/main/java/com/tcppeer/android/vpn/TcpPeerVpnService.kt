@@ -242,17 +242,19 @@ class TcpPeerVpnService : VpnService() {
             val effectiveIpv4 = activeLocalIpv4?.takeIf { it in ipv4Hosts } ?: ipv4Hosts.firstOrNull().orEmpty()
             val effectiveIpv6 = activeLocalIpv6?.takeIf { it in ipv6Hosts } ?: ipv6Hosts.firstOrNull().orEmpty()
             val signature = "$network|v4=$effectiveIpv4|v6=$effectiveIpv6"
+            val coordOnIpv4 = coordinatorSocket?.takeUnless { it.isClosed }?.inetAddress is Inet4Address
+            val shouldUpgradeToIpv6 = coordOnIpv4 && ipv6Hosts.isNotEmpty() && coordinatorHasIpv6
             val changed = synchronized(this) {
                 val previousNetwork = underlyingNetwork
                 val previous = underlyingNetworkSignature
                 underlyingNetwork = network
                 underlyingNetworkSignature = signature
                 if (previousNetwork == null) {
-                    false
+                    shouldUpgradeToIpv6
                 } else if (previousNetwork != network) {
                     true
                 } else {
-                    previous != null && previous != signature
+                    (previous != null && previous != signature) || shouldUpgradeToIpv6
                 }
             }
             if (tunnel != null) {
@@ -590,7 +592,23 @@ class TcpPeerVpnService : VpnService() {
         val stableLinkAddresses = stableLinks + recoveredLinks
         val activeAddresses = stableLinkAddresses.map { it.address } +
             TransportPolicy.clatIpv4Addresses()
-        val (localIpv4, localIpv6) = TransportPolicy.localAddresses(activeAddresses)
+        var (localIpv4, localIpv6) = TransportPolicy.localAddresses(activeAddresses)
+        if (localIpv6.isEmpty() && kernelAddresses != null) {
+            val kernelIpv6 = kernelAddresses.filterIsInstance<Inet6Address>().filter { addr ->
+                TransportPolicy.isUsableIpv6(addr) &&
+                    runCatching {
+                        OsTcpSocket(OsConstants.AF_INET6).use { probe ->
+                            probe.bindNetwork(physicalNetwork)
+                            probe.bind(InetSocketAddress(addr, 0))
+                        }
+                    }.onSuccess {
+                        Log.i(TAG, "Kernel-confirmed global IPv6 ${addr.hostAddress?.substringBefore('%')} on network=$physicalNetwork (LinkProperties lagged)")
+                    }.isSuccess
+            }
+            if (kernelIpv6.isNotEmpty()) {
+                localIpv6 = kernelIpv6
+            }
+        }
         val rawLinkFlags = if (localIpv6.isEmpty()) {
             " rawLinks=[${allLinkAddresses.joinToString { "${it.address.hostAddress}(flags=0x${it.flags.toString(16)})" }}]"
         } else {
@@ -1258,6 +1276,28 @@ class TcpPeerVpnService : VpnService() {
                     addresses.ipv6, peerOutputs, tunPackets,
                 )
             }
+            val ipv6UpgradeProbeJob = if (coordinator.inetAddress is Inet4Address) {
+                launch(Dispatchers.IO) {
+                    while (isActive && !disconnectRequested.get() && !destroyed && connectionGeneration.get() == generation) {
+                        delay(30_000)
+                        if (!isActive || disconnectRequested.get() || destroyed || connectionGeneration.get() != generation) break
+                        val resolved = runCatching { resolveCoordinatorAddresses(config, physicalNetwork) }.getOrNull().orEmpty()
+                        val hasCoordIpv6 = resolved.any { it is Inet6Address }
+                        coordinatorHasIpv6 = hasCoordIpv6
+                        if (!hasCoordIpv6) continue
+                        val hasLocalIpv6 = !activeLocalIpv6.isNullOrBlank() || runCatching {
+                            val ifaceName = physicalNetwork?.let(connectivityManager::getLinkProperties)?.interfaceName
+                            ifaceName != null && NetworkInterface.getByName(ifaceName)?.inetAddresses?.toList().orEmpty()
+                                .any { it is Inet6Address && TransportPolicy.isUsableIpv6(it) }
+                        }.getOrDefault(false)
+                        if (hasLocalIpv6) {
+                            Log.i(TAG, "Coordinator AAAA resolved while control is on IPv4 and local IPv6 is available; upgrading control to IPv6")
+                            restartForNetworkChange()
+                            break
+                        }
+                    }
+                }
+            } else null
             val endpointMappingKeepaliveJob = launch(Dispatchers.IO) {
                 val maintained = ConcurrentHashMap<Pair<DirectFamily, Int>, Pair<Socket, Job>>()
                 try {
@@ -2010,6 +2050,7 @@ class TcpPeerVpnService : VpnService() {
                     coordinatorControlJob.cancel()
                     closeQuietly(coordinator)
                 }
+                ipv6UpgradeProbeJob?.cancel()
                 endpointMappingKeepaliveJob.cancel()
                 closeEndpointMappingSockets()
                 passiveIpv4AcceptJob.cancel()
@@ -3051,6 +3092,7 @@ class TcpPeerVpnService : VpnService() {
             config, physicalNetwork,
         )
         val ipv6Addresses = resolved.filterIsInstance<Inet6Address>()
+        coordinatorHasIpv6 = ipv6Addresses.isNotEmpty()
         // Enforce TCPeer's no-IPv4-fallback policy: when local IPv6 and
         // coordinator IPv6 are both available, never fall back to IPv4.
         val addresses = if (preferIpv6 && ipv6Addresses.isNotEmpty()) {
@@ -3574,6 +3616,8 @@ class TcpPeerVpnService : VpnService() {
 
     @Volatile
     private var currentAddressAssignment: com.tcppeer.android.protocol.PeerAddressAssignment? = null
+    @Volatile
+    private var coordinatorHasIpv6: Boolean = false
     @Volatile
     private var activeVpnConfig: VpnConfiguration? = null
     @Volatile
