@@ -2,6 +2,12 @@
 
 All notable changes to TCPeer are documented in this file.
 
+## [1.0-beta.158] - 2027-01-01
+
+### Changed
+- Renamed `GET-PROBE-PORTS` / `HERE'S-PROBE-PORTS` to `WHERE-IS-THE-PROBE-PORT?` / `HERE-IS-THE-PROBE-PORT!` (`protocol.py`, `coordinator.py`, `server.py`, `TcpPeerVpnService.kt`).
+- Removed the `Peers:` header from `PEER-INFO` `Action: List` responses; clients now discover peer IDs directly from `Peer-<Peer-ID>-Device-Name` keys.
+
 ## [1.0-beta.157] - 2027-01-01
 
 ### Changed

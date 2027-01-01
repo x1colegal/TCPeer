@@ -676,10 +676,10 @@ class TcpPeerVpnService : VpnService() {
         var controlOutput: java.io.OutputStream = controlPair.second
         activeCoordinatorOutput = controlOutput
         Log.i(TAG, "Authenticated to coordinator using ${PqCrypto.KEM_ALG} + ${PqCrypto.CIPHER_ALG} (control=:${assignedControlPort ?: config.directPort})")
-        writeCoordinatorControl(controlOutput, ControlMessage("GET-PROBE-PORTS"))
+        writeCoordinatorControl(controlOutput, ControlMessage("WHERE-IS-THE-PROBE-PORT?"))
         val probeReply = TcpPeerProtocol.readControl(controlInput)
-        if (probeReply.command != "HERE'S-PROBE-PORTS") {
-            throw ProtocolException("Coordinator did not send HERE'S-PROBE-PORTS (got ${probeReply.command})")
+        if (probeReply.command != "HERE-IS-THE-PROBE-PORT!") {
+            throw ProtocolException("Coordinator did not send HERE-IS-THE-PROBE-PORT! (got ${probeReply.command})")
         }
         val coordProbePortV4 = probeReply.field("Probe-Port-IPv4")?.toIntOrNull()?.takeIf { it in 1..65535 } ?: 0
         val coordProbePortV6 = probeReply.field("Probe-Port-IPv6")?.toIntOrNull()?.takeIf { it in 1..65535 } ?: 0
@@ -1570,11 +1570,9 @@ class TcpPeerVpnService : VpnService() {
                             }
                             "PEER-INFO" -> when (message.field("Action")) {
                                 "List" -> {
-                                    val peerIds = message.field("Peers")
-                                        ?.split(",")
-                                        ?.map { it.trim() }
-                                        ?.filter { it.isNotEmpty() }
-                                        .orEmpty()
+                                    val peerIds = message.fields.keys
+                                        .filter { it.startsWith("Peer-") && it.endsWith("-Device-Name") }
+                                        .map { it.removePrefix("Peer-").removeSuffix("-Device-Name") }
                                     for (devPeerId in peerIds) {
                                         val prefix = "Peer-$devPeerId-"
                                         val coordinatorOnline = message.field("${prefix}Online") == "yes"
@@ -2876,11 +2874,9 @@ class TcpPeerVpnService : VpnService() {
             if (message.command != "PEER-INFO") continue
             when (message.field("Action")) {
                 "List" -> {
-                    val peerIds = message.field("Peers")
-                        ?.split(",")
-                        ?.map { it.trim() }
-                        ?.filter { it.isNotEmpty() }
-                        .orEmpty()
+                    val peerIds = message.fields.keys
+                        .filter { it.startsWith("Peer-") && it.endsWith("-Device-Name") }
+                        .map { it.removePrefix("Peer-").removeSuffix("-Device-Name") }
                     for (devicePeerId in peerIds) {
                         val prefix = "Peer-$devicePeerId-"
                         val coordinatorOnline = message.field("${prefix}Online") == "yes"

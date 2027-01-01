@@ -1197,11 +1197,11 @@ class Server:
             reader, writer, observed = await _handshake_once(assigned_ctrl, assigned_ctrl)
         self._coordinator_writer = writer
         LOG.info("Authenticated to coordinator using %s + %s (control=:%d)", KEM_ALG, CIPHER_ALG, assigned_ctrl or self.config.direct_port)
-        writer.write(ControlMessage("GET-PROBE-PORTS", {}).encode())
+        writer.write(ControlMessage("WHERE-IS-THE-PROBE-PORT?", {}).encode())
         await writer.drain()
         probe_reply = await read_control(reader)
-        if probe_reply.command != "HERE'S-PROBE-PORTS":
-            raise ProtocolError(f"coordinator did not send HERE'S-PROBE-PORTS (got {probe_reply.command})")
+        if probe_reply.command != "HERE-IS-THE-PROBE-PORT!":
+            raise ProtocolError(f"coordinator did not send HERE-IS-THE-PROBE-PORT! (got {probe_reply.command})")
         self._coord_probe_port_v4 = int(probe_reply.get("Probe-Port-IPv4") or 0) if (probe_reply.get("Probe-Port-IPv4") or "").isdigit() else 0
         self._coord_probe_port_v6 = int(probe_reply.get("Probe-Port-IPv6") or 0) if (probe_reply.get("Probe-Port-IPv6") or "").isdigit() else 0
         def _parse_pool(header: str) -> list[int]:
@@ -1481,7 +1481,11 @@ class Server:
                     writer.write(ControlMessage("PUNCH-READY", {"Peer-ID": requested_peer}).encode())
                     await writer.drain()
             elif message.command == "PEER-INFO" and message.get("Action") == "List":
-                peer_ids = [p.strip() for p in (message.get("Peers") or "").split(",") if p.strip()]
+                peer_ids = [
+                    k[5:-len("-Device-Name")]
+                    for k in message.fields
+                    if k.startswith("Peer-") and k.endswith("-Device-Name")
+                ]
                 device_list_peers.clear()
                 for peer_id in peer_ids:
                     prefix = f"Peer-{peer_id}-"
