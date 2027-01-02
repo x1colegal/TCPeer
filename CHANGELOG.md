@@ -2,6 +2,16 @@
 
 All notable changes to TCPeer are documented in this file.
 
+## [1.0-beta.162] - 2027-01-02
+
+### Fixed
+- Eliminated the `publishTunnel()` / `TunPacketSink` race by synchronizing TUN output swaps before closing the previous descriptor so in-place TUN updates can no longer kill `tunWriterJob` and silently drop inbound packets (`TcpPeerVpnService.kt`).
+- Updated `tunWriterJob.invokeOnCompletion` to close the currently active primary socket (`directSocket` / `meshSockets[targetPeerId]`) instead of the stale initial `direct` reference.
+- Replaced the degraded primary recovery loop (`TcpPeerVpnService.kt`) with a full `exchangePackets(..., runPeerToTun = false, runLiveness = false, runAddressRefresh = false)` session so recovered primary tunnels keep `pingRequests`, mesh routing (`directPeer`), `outputFlusher`, and byte statistics intact.
+- Fixed the `disconnect()` race by snapshotting `directSocket`, `meshSockets`, `endpointMappingSockets`, and `activePeerOutputs` before cancelling `connectionJob`, ensuring `BYE!` is sent to the Exit Node on disconnect.
+- Updated `preDirectControlLiveness` to use the encrypted `endpointMappingStreams[socket]` instead of raw cleartext socket streams.
+- Scheduled `self._schedule_reset_peer_tcp_flows(peer_id)` on `PEER-DISCONNECTED` in `src/tcppeer/server.py` instead of calling `_reset_peer_tcp_flows(peer_id)` without awaiting it.
+
 ## [1.0-beta.161] - 2027-01-01
 
 ### Fixed

@@ -1399,9 +1399,7 @@ class Server:
                     self.store.update_peer(peer_id, transport="-", endpoint=None, online=False)
                     if stale is not None:
                         _close_with_reset(stale)
-                    reset_flows = getattr(self, "_reset_peer_tcp_flows", None)
-                    if reset_flows is not None:
-                        reset_flows(peer_id)
+                    self._schedule_reset_peer_tcp_flows(peer_id)
             elif message.command == "CONNECTION-DIED!!":
                 peer_id = (message.get("Peer-ID") or "").strip()
                 reason = (message.get("Reason") or "").strip()

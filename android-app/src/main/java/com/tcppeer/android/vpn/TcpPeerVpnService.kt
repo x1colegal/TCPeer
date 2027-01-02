@@ -90,7 +90,14 @@ private data class TunStreams(
 )
 
 private class TunPacketSink(@Volatile var output: FileOutputStream) {
+    private val outputLock = Any()
     private val packets = Channel<ByteArray>(capacity = 2048)
+
+    fun replaceOutput(newOutput: FileOutputStream) {
+        synchronized(outputLock) {
+            output = newOutput
+        }
+    }
 
     // Direct-socket readers must never block on a TUN write. A blocked
     // FileOutputStream.write() would stall raw IP and TPCP for that peer.
@@ -99,7 +106,14 @@ private class TunPacketSink(@Volatile var output: FileOutputStream) {
 
     suspend fun consume() {
         for (packet in packets) {
-            output.write(packet)
+            synchronized(outputLock) {
+                val target = output
+                try {
+                    target.write(packet)
+                } catch (error: java.io.IOException) {
+                    if (output === target) throw error
+                }
+            }
         }
     }
 
@@ -1083,12 +1097,17 @@ class TcpPeerVpnService : VpnService() {
                 }
                 endpointMappingSockets.entries.forEach { (key, socket) ->
                     try {
-                        TcpPeerProtocol.writeControl(socket.getOutputStream(), ControlMessage("PING"))
+                        val (mIn, mOut) = endpointMappingStreams[socket] ?: return@forEach
+                        synchronized(socket) {
+                            TcpPeerProtocol.writeControl(mOut, ControlMessage("PING"))
+                        }
                         socket.soTimeout = 15_000
-                        val reply = TcpPeerProtocol.readControl(socket.getInputStream())
+                        val reply = TcpPeerProtocol.readControl(mIn)
                         if (reply.command == "PING") {
-                            TcpPeerProtocol.writeControl(socket.getOutputStream(), ControlMessage("PONG", reply.fields))
-                            TcpPeerProtocol.readControl(socket.getInputStream())
+                            synchronized(socket) {
+                                TcpPeerProtocol.writeControl(mOut, ControlMessage("PONG", reply.fields))
+                            }
+                            TcpPeerProtocol.readControl(mIn)
                         }
                     } catch (e: Throwable) {
                         closeQuietly(socket)
@@ -1308,10 +1327,13 @@ class TcpPeerVpnService : VpnService() {
                 if (error != null && error !is CancellationException && !disconnectRequested.get()) {
                     Log.e(
                         TAG,
-                        "TUN writer stopped unexpectedly; closing the primary direct socket to reconnect",
+                        "TUN writer stopped unexpectedly; closing the active primary direct socket to reconnect",
                         error,
                     )
-                    closeQuietly(direct)
+                    val activePrimary = synchronized(meshAdoptionLock) {
+                        directSocket ?: meshSockets[targetPeerId]
+                    } ?: direct
+                    closeQuietly(activePrimary)
                 }
             }
             // Mesh peers may use either family independently of the primary
@@ -2075,37 +2097,29 @@ class TcpPeerVpnService : VpnService() {
                         delay(500)
                         continue
                     }
-                    val recoveredStreams = publishTunnel(generation, recoveredDescriptor)
-                    tunPackets.output = recoveredStreams.output
+                    val recoveredStreams = publishTunnel(generation, recoveredDescriptor, tunPackets)
                     updateConnectedUsing(targetPeerId, recoveredEndpoint, familyLabel(recoveredFamily))
                     Log.i(TAG, "Re-established VPN tunnel on recovered primary socket $recoveredEndpoint (coordinator kept alive)")
-                    val buffer = ByteArray(65_535)
-                    val tunPoll = StructPollfd().apply {
-                        fd = recoveredStreams.input.fd
-                        events = OsConstants.POLLIN.toShort()
-                    }
                     try {
-                        while (
-                            isCoordinatorAlive() &&
-                            !disconnectRequested.get() &&
-                            !destroyed &&
-                            connectionGeneration.get() == generation &&
-                            !activeDirect.isClosed &&
-                            meshSockets[targetPeerId] === activeDirect
-                        ) {
-                            val ready = Os.poll(arrayOf(tunPoll), 200)
-                            if (ready <= 0) continue
-                            if ((tunPoll.revents.toInt() and (OsConstants.POLLERR or OsConstants.POLLHUP or OsConstants.POLLNVAL)) != 0) break
-                            val count = Os.read(recoveredStreams.input.fd, buffer, 0, buffer.size)
-                            if (count <= 0) continue
-                            synchronized(activeOut) {
-                                TcpPeerProtocol.writeData(activeOut, buffer, 0, count)
-                                activeOut.flush()
-                            }
-                        }
+                        exchangePackets(
+                            config,
+                            generation,
+                            controlOutput,
+                            recoveredStreams.input,
+                            activeDirect,
+                            BufferedInputStream(activeDirect.getInputStream(), DIRECT_STREAM_BUFFER_BYTES),
+                            activeOut,
+                            addresses.ipv6,
+                            targetPeerId,
+                            peerOutputs,
+                            tunPackets,
+                            runPeerToTun = false,
+                            runLiveness = false,
+                            runAddressRefresh = false,
+                        )
                     } catch (error: Exception) {
                         if (error is CancellationException) throw error
-                        Log.w(TAG, "Recovered primary TUN->peer pump ended; waiting for next re-punch", error)
+                        Log.w(TAG, "Recovered primary exchangePackets ended; waiting for next re-punch", error)
                     } finally {
                         closeQuietly(recoveredStreams.input)
                         closeTunnelOnly()
@@ -3840,8 +3854,7 @@ class TcpPeerVpnService : VpnService() {
             }
             return
         }
-        val newStreams = publishTunnel(activeTunnelGeneration, newDescriptor)
-        tunSink.output = newStreams.output
+        val newStreams = publishTunnel(activeTunnelGeneration, newDescriptor, tunSink)
         tunInputRef.set(newStreams.input)
         Log.i(
             TAG,
@@ -4033,6 +4046,9 @@ class TcpPeerVpnService : VpnService() {
         primaryPeerId: String,
         peerOutputs: ConcurrentHashMap<String, java.io.OutputStream>,
         tunPackets: TunPacketSink,
+        runPeerToTun: Boolean = true,
+        runLiveness: Boolean = true,
+        runAddressRefresh: Boolean = true,
     ) = coroutineScope {
         val currentTunInput = java.util.concurrent.atomic.AtomicReference(tunInput)
         activeTunInputRef = currentTunInput
@@ -4241,14 +4257,31 @@ class TcpPeerVpnService : VpnService() {
         }
         val establishedAtMs = android.os.SystemClock.elapsedRealtime()
         val lastDataPlanePong = AtomicLong(System.nanoTime())
-        val (dataPlaneLiveness, dataPlaneKeepalive) = launchDataPlaneLivenessAndKeepalive(
-            scope = this,
-            label = "Primary",
-            socket = directSocket,
-            output = directOutput,
-            lastPong = lastDataPlanePong,
-        )
-        val addressRefreshJob = launch(Dispatchers.IO) {
+        val (dataPlaneLiveness, dataPlaneKeepalive) = if (runLiveness) {
+            launchDataPlaneLivenessAndKeepalive(
+                scope = this,
+                label = "Primary",
+                socket = directSocket,
+                output = directOutput,
+                lastPong = lastDataPlanePong,
+            )
+        } else {
+            val watch = launch(Dispatchers.IO) {
+                while (
+                    isActive &&
+                    isCoordinatorAlive() &&
+                    !disconnectRequested.get() &&
+                    !destroyed &&
+                    connectionGeneration.get() == generation &&
+                    !directSocket.isClosed &&
+                    meshSockets[primaryPeerId] === directSocket
+                ) {
+                    delay(200)
+                }
+            }
+            watch to launch(Dispatchers.IO) { kotlinx.coroutines.awaitCancellation() }
+        }
+        val addressRefreshJob = if (runAddressRefresh) launch(Dispatchers.IO) {
             try {
                 while (true) {
                     delay(30_000)
@@ -4269,8 +4302,8 @@ class TcpPeerVpnService : VpnService() {
                 Log.w(TAG, "30s TPAP refresh failed; closing direct socket", error)
                 closeQuietly(directSocket)
             }
-        }
-        val peerToTun = launch(Dispatchers.IO) {
+        } else null
+        val peerToTun = if (runPeerToTun) launch(Dispatchers.IO) {
             val packet = ByteArray(65_535)
             var byteBatch = 0L
             var packetBatch = 0
@@ -4305,8 +4338,7 @@ class TcpPeerVpnService : VpnService() {
                         if (updated != null && updated != currentAddressAssignment) {
                                 val newDescriptor = establishTunnel(config, updated)
                                 if (newDescriptor != null) {
-                                    val newStreams = publishTunnel(generation, newDescriptor)
-                                    tunPackets.output = newStreams.output
+                                    val newStreams = publishTunnel(generation, newDescriptor, tunPackets)
                                     currentTunInput.set(newStreams.input)
                                     currentAddressAssignment = updated
                                     TcpPeerRuntime.update {
@@ -4362,7 +4394,7 @@ class TcpPeerVpnService : VpnService() {
                 if (error is CancellationException) throw error
                 Log.w(TAG, "Primary peerToTun ended; keeping session alive for re-punch", error)
             }
-        }
+        } else launch(Dispatchers.IO) { kotlinx.coroutines.awaitCancellation() }
         activePrimaryTunToPeer = tunToPeer
         try {
             // Wait for the primary direct socket side to finish. If only the
@@ -4379,11 +4411,14 @@ class TcpPeerVpnService : VpnService() {
             }
         } finally {
             byeAckSignals.remove(primaryPeerId)?.complete(Unit)
+            addressRefreshJob?.cancel()
             pingRequests.cancel()
+            statistics.cancel()
             dataPlaneLiveness.cancel()
             dataPlaneKeepalive.cancel()
             outputFlusher.cancel()
             peerToTun.cancel()
+            if (!runPeerToTun) tunToPeer.cancel()
             pendingTppPings.clear()
             closeQuietly(directSocket)
             val wasCleanBye = cleanByeSockets.remove(directSocket)
@@ -4465,7 +4500,7 @@ class TcpPeerVpnService : VpnService() {
             }
             tunToPeer.cancel()
             pingRequests.cancel()
-            addressRefreshJob.cancel()
+            addressRefreshJob?.cancel()
             statistics.cancel()
             closeQuietly(currentTunInput.get())
         }
@@ -4686,10 +4721,6 @@ class TcpPeerVpnService : VpnService() {
         pendingRestartJob = null
         pendingDisconnectJob?.cancel()
         pendingDisconnectJob = null
-        val disconnectGeneration = connectionGeneration.incrementAndGet()
-        val stoppedJob = connectionJob
-        connectionJob = null
-        stoppedJob?.cancel()
         val config = activeVpnConfig
         val coordSock = coordinatorSocket
         val coordOut = activeCoordinatorOutput
@@ -4702,6 +4733,10 @@ class TcpPeerVpnService : VpnService() {
             (dirSock != null && !dirSock.isClosed) ||
             meshCopy.values.any { !it.isClosed } ||
             mappingCopy.values.any { !it.isClosed }
+        val disconnectGeneration = connectionGeneration.incrementAndGet()
+        val stoppedJob = connectionJob
+        connectionJob = null
+        stoppedJob?.cancel()
 
         if (!destroyed && activeServiceInstance.get() === this) {
             TcpPeerRuntime.replace(VpnRuntimeState())
@@ -4929,7 +4964,11 @@ class TcpPeerVpnService : VpnService() {
     }
 
     @Synchronized
-    private fun publishTunnel(generation: Long, descriptor: ParcelFileDescriptor): TunStreams {
+    private fun publishTunnel(
+        generation: Long,
+        descriptor: ParcelFileDescriptor,
+        tunSink: TunPacketSink? = null,
+    ): TunStreams {
         if (disconnectRequested.get() || connectionGeneration.get() != generation) {
             closeQuietly(descriptor)
             throw CancellationException("VPN interface belongs to a cancelled connection")
@@ -4954,6 +4993,7 @@ class TcpPeerVpnService : VpnService() {
         tunnel = descriptor
         tunnelInput = input
         tunnelOutput = output
+        tunSink?.replaceOutput(output)
         underlyingNetwork?.let { runCatching { setUnderlyingNetworks(arrayOf(it)) } }
         closeQuietly(prevInput)
         closeQuietly(prevOutput)
